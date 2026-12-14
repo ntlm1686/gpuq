@@ -112,9 +112,12 @@ def coordinate():
                     cards=observe(CFG)
                     if not set(q.owner)<=set(cards):raise ValueError('Missing configured GPU')
                     q.cards={i:cards[i] for i in sorted(q.owner)}
-                    q.updated=time.time()
+                    now=time.time()
+                    if not q.fresh(now):q.idle.clear()
+                    q.updated=now
                     q.error=''
                 except Exception as e:q.error=str(e)
+                q.sample(time.time())
                 next_check=time.monotonic()+CFG['poll_seconds']
             srv.handle_request()
 
@@ -136,14 +139,18 @@ def submit(argv,cwd,name,count,minutes,mode,minimum=None,after=None):
     return rpc('submit',**spec)
 
 
-def sharing(lend=None,borrow=None):
+def sharing(lend=None,borrow=None,idle_minutes=None,long_minutes=None):
     p=HOME/'sharing'
-    value=read(p) if p.exists() else dict(lend=False,borrow=False)
-    if lend is not None or borrow is not None:
-        for k,v in [('lend',lend),('borrow',borrow)]:
-            if v is not None:
-                if type(v)!=bool:raise ValueError('Boolean expected')
-                value[k]=v
+    value=dict(lend='auto',borrow=False,idle_minutes=CFG['idle_minutes'],long_minutes=CFG['long_minutes'])
+    if p.exists():value.update(read(p))
+    changes=dict(lend=lend,borrow=borrow,idle_minutes=idle_minutes,long_minutes=long_minutes)
+    if any(v is not None for v in changes.values()):
+        for k,v in changes.items():
+            if v is None:continue
+            if k.endswith('_minutes'):
+                if type(v)!=int or not 0<=v<=10**9:raise ValueError('Expected nonnegative minutes')
+            elif type(v)!=bool and (k!='lend' or v!='auto'):raise ValueError('Invalid sharing setting')
+            value[k]=v
         write(p,value)
     return value
 
@@ -158,11 +165,6 @@ def launch(j):
     if len(set(ids))!=len(ids) or not spec['minimum']<=len(ids)<=spec['count']:raise ValueError('Invalid grant')
     allowed=own if spec['mode']=='owned' or not sharing()['borrow'] else sum(CFG['owners'].values(),[])
     if not set(ids)<=set(allowed):raise ValueError('GPU outside local policy')
-    if not j.get('confirmed') and ('stop' in j or j['end']<=time.time()):
-        rpc('confirm',id=j['id'],idle=False)
-        return
-    if j['end']<=time.time() or 'stop' in j:raise ValueError('Expired grant')
-    if j['end']>time.time()+spec['minutes']*60+2:raise ValueError('Invalid deadline')
     try:
         cards=observe(CFG)
         idle=all(not cards[i]['busy'] for i in ids)
@@ -173,7 +175,7 @@ def launch(j):
     elif not rpc('confirm',id=j['id'],idle=idle):
         return
     devices=[cards[i]['uuid'] for i in ids]
-    write(d/'grant',dict(end=j['end'],devices=devices,ids=ids))
+    write(d/'grant',dict(devices=devices,ids=ids))
     with (d/'log').open('ab') as log:
         subprocess.Popen([PYTHON,'-m','gpuq','_run',j['id']],cwd=BASE,stdin=subprocess.DEVNULL,
                          stdout=log,stderr=log,start_new_session=True)
@@ -184,7 +186,7 @@ def supervise(key):
     spec,grant=read(d/'spec'),read(d/'grant')
     mutex=lock(key+'/supervisor.lock')
     if (d/'done').exists() or (d/'started').exists():return
-    write(d/'started',dict(pid=os.getpid()))
+
     env=dict(os.environ,CUDA_VISIBLE_DEVICES=','.join(grant['devices']),
              GPUQ_GPU_IDS=','.join(map(str,grant['ids'])),GPUQ_NGPUS=str(len(grant['ids'])),
              GPUQ_JOB_ID=key,PYTHONUNBUFFERED='1')
@@ -192,16 +194,17 @@ def supervise(key):
     env.pop('GPUQ_TOKEN',None)
     print('GPUQ physical GPUs',grant['ids'],flush=True)
     try:
+        started=time.time()
+        begin=time.monotonic()
         p=subprocess.Popen(spec['argv'],cwd=spec['cwd'],env=env,start_new_session=True)
     except Exception as e:
         print('Launch failed:',e,flush=True)
         write(d/'done',dict(code=127,stopped=False))
         return
+    write(d/'started',dict(pid=os.getpid(),started_at=started))
     stopped=False
     while p.poll() is None:
-        deadline=grant['end']
-        if (d/'stop').exists():deadline=min(deadline,read(d/'stop'))
-        if time.time()>=deadline:
+        if (d/'manual_cancel').exists():
             stopped=True
             print('GPUQ sending SIGTERM to job group',flush=True)
             try:os.killpg(p.pid,signal.SIGTERM)
@@ -215,23 +218,29 @@ def supervise(key):
             try:os.killpg(p.pid,signal.SIGKILL)
             except ProcessLookupError:pass
             break
-        time.sleep(0.5)
-    write(d/'done',dict(code=p.wait(),stopped=stopped))
+        try:p.wait(timeout=0.5)
+        except subprocess.TimeoutExpired:pass
+    write(d/'done',dict(code=p.wait(),stopped=stopped,started_at=started,finished_at=time.time(),
+                        actual_seconds=round(time.monotonic()-begin,3)))
 
 
 def tick():
     ready=[p.parent.name for p in HOME.glob('*/spec') if not (p.parent/'grant').exists()
            and not (p.parent/'done').exists()]
-    jobs=rpc('poll',ready=ready,**sharing())
+    jobs=rpc('poll',protocol=2,ready=ready,**sharing())
     for j in jobs:
         d=local(j['id'])
         if not (d/'spec').is_file():continue
-        if 'stop' in j:write(d/'stop',j['stop'])
+        if j.get('cancel_requested'):
+            write(d/'manual_cancel',True)
+            if not (d/'grant').exists():write(d/'done',dict(code=125,stopped=True))
+        if (d/'started').exists() and 'started_at' not in j:
+            rpc('started',id=j['id'],started_at=read(d/'started')['started_at'])
         if not (d/'grant').exists() and not (d/'done').exists():
             try:launch(j)
             except Exception as e:
                 with (d/'log').open('a') as f:print('GPUQ:',e,file=f)
-                write(d/'done',dict(code=125,stopped='stop' in j))
+                write(d/'done',dict(code=125,stopped=False))
         if (d/'done').exists():rpc('finish',id=j['id'],**read(d/'done'))
 
 

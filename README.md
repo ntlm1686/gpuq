@@ -1,6 +1,6 @@
 # GPUQ
 
-A cooperative GPU queue for people and coding agents sharing a Linux machine. Each user has priority on their own GPUs. Idle cards can be lent to interruptible jobs when both people opt in.
+A cooperative GPU queue for people and coding agents sharing a Linux machine. Each user has priority on their own GPUs. Idle cards can be lent to other members after an idle window.
 
 GPUQ combines a local CLI, a private browser dashboard, and an optional Codex skill. The scheduler coordinates allocations over a Unix socket. Each worker runs commands under its own Linux account. The dashboard currently uses Chinese labels.
 
@@ -33,7 +33,7 @@ For another account on the same machine, clone the same release, copy the agreed
 
 ```bash
 gpuq check
-gpuq submit --name sanity --gpus 1 --time 5m -- bash -c 'echo "$GPUQ_GPU_IDS"'
+gpuq submit --name sanity --gpus 1 --estimate 5m -- bash -c 'echo "$GPUQ_GPU_IDS"'
 gpuq queue
 gpuq job JOB_UUID
 gpuq logs JOB_UUID
@@ -47,20 +47,16 @@ Use foreground commands and absolute executable paths. The worker supplies the e
 
 ## Sharing and fairness
 
-Lending and borrowing are both off by default. The owner runs `gpuq share --lend on` and the borrower runs `gpuq share --borrow on`. Both workers must be online for a new loan. Use `gpuq inbox` for current reservations and return requests.
+Each owner can set `gpuq share --lend auto --idle 30m --long 6h` or edit minutes on the dashboard. Auto lending starts after continuous inactivity across the entire group. External work and telemetry loss reset the timer. Use `--lend on` for immediate lending or `--lend off` to opt out. Borrowing defaults off. Enable it with `gpuq share --borrow on`. Both workers must be online and updated. Owned jobs use local cards, borrow jobs prefer them and spare jobs run last.
 
-| Mode | Placement | Owner recall |
-|---|---|---|
-| owned (default) | Only your own cards | Protected from loan recalls |
-| borrow | Own cards first, then authorized idle cards | Configurable grace period |
-| spare | Lowest priority | Immediate recall of borrowed GPUs |
+A single job estimated above the lender's threshold requires approval before borrowing. Check `gpuq inbox`, coordinate with `gpuq send USER "text" --job UUID` and approve with `gpuq approve UUID`. The dashboard shows the latest 50 messages. Poll `gpuq messages --after ID --wait 60` with the last message ID for up to 100 more. Messages are stored by the coordinator and require an active reader.
 
 ```bash
-gpuq submit --name elastic --mode borrow --min-gpus 2 --gpus 4 --time 2h -- \
+gpuq submit --name elastic --mode borrow --min-gpus 2 --gpus 4 --estimate 2h -- \
   bash -c 'exec torchrun --standalone --nproc-per-node="$GPUQ_NGPUS" train.py'
 ```
 
-Elastic jobs choose the device count at launch. Ordinary distributed training cannot shrink in place. **Timeout, cancellation or recall can terminate the entire process group.** GPUQ sends SIGTERM and then SIGKILL after the configured termination window. It does not save checkpoints or resume work. Use `gpuq cancel JOB_UUID` for your job and `gpuq recall JOB_UUID` for a loan on your cards.
+Elastic jobs choose the device count at launch. Ordinary distributed training cannot shrink in place. The dashboard compares estimates with actual process runtime. Estimates, owner requests (`gpuq recall UUID`), reservations and policy changes never interrupt work. Only cancel a running job on explicit human request. The submitter confirms `gpuq cancel UUID` interactively before the supervisor sends SIGTERM and, if needed, SIGKILL.
 
 Owner-sized requests take priority. Short tasks can backfill known gaps. Equally ranked borrowers alternate when both can run. Fixed requests for the entire machine may wait under sustained owner demand. Reserve your cards against lending with `gpuq reserve --gpus 0,1 --start YYYY-MM-DDTHH:MM --time 2h` using your own indices and an ISO date. Reservations do not stop your own jobs or external processes.
 

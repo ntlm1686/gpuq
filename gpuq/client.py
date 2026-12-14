@@ -15,10 +15,11 @@ def inbox(status):
             continue
         if j['user'] == me or own.intersection(j['borrowed']):
             loans.append(j)
-            if 'stop' in j:
+            if 'return_requested' in j:
                 returns.append(dict(id=j['id'], borrower=j['user'], cards=j['borrowed'],
-                                    reason=j['reason'], deadline=min(j['stop'], j['end'])))
-    return dict(user=me, now=status['now'], returns=returns, loans=loans, reservations=reservations)
+                                    reason=j['reason'], requested=j['return_requested']))
+    return dict(user=me, now=status['now'], returns=returns, loans=loans, reservations=reservations,
+                messages=status.get('messages',[]),requests=status.get('requests',[]))
 
 
 def check(status):
@@ -36,9 +37,8 @@ def check(status):
     return dict(user=me, now=status['now'], owned=owned, workers=status['workers'],
                 error=status['error'], cards=cards,
                 idle_owned=[c['id'] for c in cards if c['id'] in owned and c['state']=='idle'],
-                queue=[{k:j[k] for k in ('id','name','user','state','count','reason')} for j in live],
-                grace_seconds=status['grace'], borrow_limit_minutes=status['limit'],
-                **{k:v for k,v in inbox(status).items() if k in ('returns','reservations')})
+                queue=[{k:j[k] for k in ('id','name','user','state','count','reason','minutes','started_at') if k in j} for j in live],
+                **{k:v for k,v in inbox(status).items() if k in ('returns','reservations','requests')})
 
 
 def job(key):

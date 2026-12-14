@@ -56,6 +56,10 @@ class Queue:
         self.db.execute('pragma synchronous=FULL')
         self.db.execute('create table if not exists records (id text primary key, payload text)')
         self.items = {i:json.loads(s) for i,s in self.db.execute('select * from records order by rowid')}
+        self.idle = {}
+        self.db.execute("""create table if not exists messages (
+            id integer primary key, sender text, recipient text, sent real, body text, job text)""")
+        self.db.row_factory = sqlite3.Row
         self.cards = {}
         self.error = 'Waiting for telemetry'
         self.workers = {}
@@ -83,14 +87,13 @@ class Queue:
             raise ValueError('Unknown mode')
         if mode=='owned' and count>len(self.own[u]):
             raise ValueError('Owned jobs must fit on your own GPUs')
-        minutes = integer(a['minutes'],1,60*24*90)
-        if mode!='owned' and minutes>self.cfg['borrow_limit_minutes']:
-            raise ValueError('Shorten the time limit for borrowing')
+        minutes = a['minutes']
+        if type(minutes)!=int or minutes<1:raise ValueError('Estimate positive minutes')
         key = str(uuid.UUID(a['id']))
         if key in self.items:
             raise ValueError('Duplicate ID')
         j = dict(id=key, user=u, name=name_of(a['name']), created=now, count=count, minimum=minimum,
-                 minutes=minutes, mode=mode, state='queued', cards=[], borrowed=[], reason='Queued')
+                 minutes=minutes, estimated_seconds=minutes*60, mode=mode, state='queued', cards=[], borrowed=[], reason='Queued')
         after=a.get('after')
         if after:
             prior=self.items.get(after)
@@ -127,31 +130,58 @@ class Queue:
         self.reclaim(now)
         return j
 
-    def recall(self,j,now,reason,by=None):
-        if not j['borrowed']:
+    def sample(self,now):
+        if not self.fresh(now):
+            self.idle.clear()
             return
-        delay=0 if j['mode']=='spare' else self.cfg['grace_seconds']
-        deadline=now+delay
-        if by is not None:
-            deadline=min(deadline, max(now,by-self.cfg['terminate_seconds']))
-        if deadline < j.get('stop',float('inf')):
-            j.update(stop=deadline,reason=reason)
+        allocated={i for j in self.active() if j.get('confirmed') for i in j['cards']}
+        for u,ids in self.own.items():
+            if any(i in allocated or self.cards[i]['busy'] for i in ids):
+                self.idle.pop(u,None)
+            else:
+                self.idle.setdefault(u,now)
+
+    def policy(self,u,now):
+        w=self.workers.get(u,{})
+        idle=w.get('idle_minutes',self.cfg['idle_minutes'])
+        long=w.get('long_minutes',self.cfg['long_minutes'])
+        elapsed=max(0,now-self.idle.get(u,now))
+        mode=w.get('lend','auto')
+        online=self.online(u,now)
+        ready=mode is True or (mode=='auto' and u in self.idle and elapsed>=idle*60)
+        return dict(**{**w,'lend':mode,'idle_minutes':idle,'long_minutes':long},
+                    online=online,idle_seconds=int(elapsed),can_lend=online and self.fresh(now) and ready)
+
+    def needs_approval(self,j,v,now):
+        return (j['mode']!='owned' and j['user']!=v and
+                j['minutes']>self.policy(v,now)['long_minutes'] and v not in j.get('approved',[]))
+
+    def allows(self,j,v,now):
+        return self.policy(v,now)['can_lend'] and not self.needs_approval(j,v,now)
+
+    def messages(self,u,after=None):
+        sql='select * from messages where (sender=? or recipient=?)'
+        if after is None:
+            rows=self.db.execute(sql+' order by id desc limit 50',(u,u))
+            return list(reversed([dict(r) for r in rows]))
+        return [dict(r) for r in self.db.execute(sql+' and id>? order by id limit 100',(u,u,int(after)))]
+
+    def recall(self,j,now,reason):
+        if j['borrowed'] and 'return_requested' not in j:
+            j.update(return_requested=now,reason=reason)
             self.save(j)
 
     def reclaim(self,now):
         active=self.active()
         for j in active:
-            if now>=j['end'] and 'stop' not in j:
-                j.update(stop=j['end'],reason='Time limit')
-                self.save(j)
             for i in j['borrowed']:
                 owner=self.owner[i]
                 if self.online(owner,now) and not self.workers[owner]['lend']:
                     self.recall(j,now,'Owner disabled lending')
                 for r in self.items.values():
-                    if r['state']=='reserved' and i in r['cards'] and r['end']>now and (
-                            r['start']<=now+self.cfg['grace_seconds']+self.cfg['terminate_seconds']):
-                        self.recall(j,now,'Owner reservation',r['start'])
+                    if (r['state']=='reserved' and i in r['cards'] and r['end']>now
+                            and r['start']<max(j['end'],now+1)):
+                        self.recall(j,now,'Owner reservation')
         for u,ids in self.own.items():
             if not self.online(u,now):
                 continue
@@ -162,13 +192,14 @@ class Queue:
             occupied={i:j for j in active for i in j['cards']}
             free=sum(i not in occupied and i in self.cards and not self.cards[i]['busy'] for i in ids)
             borrowers=[j for j in active if set(ids)&set(j['borrowed'])]
-            for j in sorted(borrowers,key=lambda x:('stop' not in x,x['mode']!='spare',x['end'])):
+            for j in sorted(borrowers,key=lambda x:('return_requested' not in x,x['mode']!='spare',x['end'])):
                 if free>=need:break
                 self.recall(j,now,'Owner demand')
                 free+=len(set(ids)&set(j['borrowed']))
 
     def plan(self,now):
         self.advance(now)
+        self.sample(now)
         self.reclaim(now)
         if not self.fresh(now):return {}
         held={i for j in self.active() for i in j['cards']}
@@ -194,12 +225,12 @@ class Queue:
             if not self.online(u,now):
                 j['reason']='Worker offline'
                 continue
-            finish=now+60*j['minutes']+self.cfg['terminate_seconds']
+            finish=now+60*j['minutes']
             own=sorted(i for i in free if self.owner[i]==u and finish<=until[i])
             other=[]
             if j['mode']!='owned' and self.workers[u]['borrow']:
                 other=sorted(i for i in free if self.owner[i]!=u and finish<=min(until[i],lend_until[i])
-                             and self.online(self.owner[i],now) and self.workers[self.owner[i]]['lend'])
+                             and self.allows(j,self.owner[i],now))
             chosen=(own+other)[:j['count']]
             # A flexible grant cannot take idle cards already requested by their owner.
             if other:
@@ -216,9 +247,11 @@ class Queue:
                 j['reason']='Ready'
             else:
                 j['reason']='Waiting for lending or capacity' if j['mode']!='owned' else 'Waiting for own GPUs'
+                if self.workers[u]['borrow'] and any(self.needs_approval(j,v,now) for v in self.own):
+                    j['reason']='Awaiting owner approval'
                 if j['minimum']<=len(self.own[u]) and j['mode']!='spare':
-                    # Allow short backfill only if a known lease end bounds the wait.
-                    ends=[min(a['end'],a.get('stop',float('inf'))) for a in self.active()
+                    # Allow short backfill only if a predicted finish bounds the wait.
+                    ends=[a['end'] for a in self.active()
                           if set(a['cards'])&set(self.own[u])]
                     for i in own:until[i]=min(until[i], min(ends,default=now))
         return offers
@@ -229,8 +262,22 @@ class Queue:
         op=a['op']
         if op=='submit':return self.add(u,a,now)
         if op=='reserve':return self.reserve(u,a,now)
+        if op=='messages':return self.messages(u,a.get('after'))
+        if op=='send':
+            v=a['recipient']
+            body=a['body'].strip()
+            if v==u or v not in self.own:raise ValueError('Choose another member')
+            if not body.isprintable() or not 1<=len(body)<=1000:raise ValueError('Use 1–1000 printable characters')
+            if a.get('job') and a['job'] not in self.items:raise ValueError('Unknown job')
+            cur=self.db.execute('insert into messages(sender,recipient,sent,body,job) values(?,?,?,?,?)',
+                                (u,v,now,body,a.get('job')))
+            return dict(id=cur.lastrowid,sent=now)
         if op=='poll':
-            self.workers[u]=dict(seen=now,lend=a.get('lend') is True,borrow=a.get('borrow') is True)
+            if a.get('protocol')!=2:raise ValueError('Upgrade GPUQ worker to remove timeouts')
+            lend=a.get('lend','auto')
+            if type(lend)!=bool and lend!='auto':raise ValueError('Invalid lending mode')
+            self.workers[u]=dict(seen=now,lend=lend,borrow=a.get('borrow') is True,
+                **{k:integer(a.get(k,self.cfg[k]),0,10**9) for k in ('idle_minutes','long_minutes')})
             offers=self.plan(now)
             # Only claim IDs whose local launch specification is still present.
             for key,ids in offers.items():
@@ -243,10 +290,17 @@ class Queue:
         if op=='status':
             self.plan(now)
             return dict(user=u,now=now,cards=list(self.cards.values()),owners=self.own,
-                        workers={v:{**self.workers.get(v,{}),'online':self.online(v,now)} for v in self.own},
-                        jobs=list(self.items.values()),error='' if self.fresh(now) else self.error or 'Telemetry stale',
-                        grace=self.cfg['grace_seconds'],limit=self.cfg['borrow_limit_minutes'])
+                        workers={v:self.policy(v,now) for v in self.own},
+                        messages=self.messages(u),
+                        requests=[j for j in self.items.values() if j['state']=='queued'
+                                  and self.workers.get(j['user'],{}).get('borrow') and self.needs_approval(j,u,now)],
+                        jobs=list(self.items.values()),error='' if self.fresh(now) else self.error or 'Telemetry stale')
         j=self.items[a['id']]
+        if op=='approve':
+            if j['state']!='queued' or not self.needs_approval(j,u,now):raise ValueError('No pending request')
+            j.setdefault('approved',[]).append(u)
+            self.save(j)
+            return j
         if op=='recall' and j['state']=='running' and set(j['borrowed'])&set(self.own[u]):
             self.recall(j,now,'Owner request')
             return j
@@ -255,29 +309,36 @@ class Queue:
             # The worker rechecks actual devices before any command starts.
             if j.get('confirmed'):raise ValueError('Already confirmed')
             self.reclaim(now)
-            loan_ok=all(self.online(self.owner[i],now) and self.workers[self.owner[i]]['lend']
+            loan_ok=all(self.allows(j,self.owner[i],now)
                         for i in j['borrowed'])
-            if j['reason']=='Cancelled':
+            if j.get('cancel_requested'):
                 j.update(state='cancelled',ended=now)
-            elif ('stop' in j or now>=j['end'] or not loan_ok or not self.fresh(now)
+            elif ('return_requested' in j or not loan_ok or not self.fresh(now)
                   or a.get('idle') is not True or any(self.cards[i]['busy'] for i in j['cards'])):
-                for k in ('start','end','stop'):j.pop(k,None)
+                for k in ('start','end','return_requested'):j.pop(k,None)
                 j.update(state='queued',cards=[],borrowed=[],reason='Rechecking GPUs')
             else:
                 j['confirmed']=True
+                self.sample(now)
             self.save(j)
             self.advance(now)
             return j['state']=='running'
         if op=='cancel':
-            if j['state']=='running':j.update(stop=now,reason='Cancelled')
+            if j['state']=='running':
+                if a.get('confirm_running') is not True:raise ValueError('Running job requires explicit human confirmation')
+                j.update(cancel_requested=True,reason='Cancelled')
             elif j['state'] in ('queued','waiting','reserved'):j.update(state='cancelled',ended=now)
             else:raise ValueError('Already finished')
+        elif op=='started' and j['state']=='running':
+            j['started_at']=a['started_at']
         elif op=='finish' and j['state']=='running':
             code=int(a['code'])
             state='done' if code==0 else 'failed'
             if a.get('stopped'):state='cancelled' if j['reason']=='Cancelled' else 'stopped'
             if j['reason']=='Running':j['reason']='' if code==0 else f'Exit {code}'
             j.update(state=state,ended=now,code=code)
+            for k in ('started_at','finished_at','actual_seconds'):
+                if k in a:j[k]=a[k]
         else:raise ValueError('Invalid request')
         self.save(j)
         self.advance(now)

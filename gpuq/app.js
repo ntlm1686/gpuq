@@ -11,10 +11,12 @@ const node=(tag,text='',cls='')=>{const el=document.createElement(tag);el.textCo
 function row(...items){let r=node('div','','row');r.append(...items);return r}
 function bar(percent){let b=node('div','','bar'),i=node('i');i.style.width=Math.min(100,percent)+'%';b.append(i);return b}
 const date=t=>new Date(t*1000).toLocaleString('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'});
+let editing=false;
+const span=s=>s<60?s.toFixed(1)+' 秒':(s>=3600?Math.floor(s/3600)+' 小时 ':'')+Math.floor(s%3600/60)+' 分 '+Math.floor(s%60)+' 秒';
 let tab=0,data,logID,loading=false;
 const tabs=['运行与排队','预约','历史'];
 const labels={waiting:'等待前置',skipped:'已跳过',queued:'排队',running:'运行中',reserved:'预约',done:'完成',failed:'失败',cancelled:'已取消',stopped:'已中断'};
-const reasons={'Predecessor did not succeed':'前置任务未成功','Rechecking GPUs':'重新检查设备','Waiting for lending or capacity':'等待借用授权或空闲卡','Worker offline':'用户端离线','Waiting for own GPUs':'等待自有卡','Ready':'可启动','Owner request':'卡主请求归还','Owner demand':'卡主有任务','Owner reservation':'卡主预约','Owner disabled lending':'已关闭外借','Time limit':'达到时限','Cancelled':'取消任务'};
+const reasons={'Awaiting owner approval':'等待长任务借卡同意','Predecessor did not succeed':'前置任务未成功','Rechecking GPUs':'重新检查设备','Waiting for lending or capacity':'等待借用授权或空闲卡','Worker offline':'用户端离线','Waiting for own GPUs':'等待自有卡','Ready':'可启动','Owner request':'卡主请求归还','Owner demand':'卡主有任务','Owner reservation':'卡主预约','Owner disabled lending':'已关闭外借','Time limit':'达到时限','Cancelled':'取消任务'};
 function button(text,fn){
  let b=node('button',text);b.onclick=async()=>{try{b.disabled=true;await fn()}catch(e){alert(e.message)}finally{b.disabled=false}};return b
 }
@@ -28,9 +30,9 @@ function render(){
   const owner=Object.keys(owners).find(u=>owners[u].includes(c.id));
   const job=jobs.find(j=>j.state==='running'&&j.cards.includes(c.id));
   const reserved=jobs.some(j=>j.state==='reserved'&&j.start<=now&&j.end>now&&j.cards.includes(c.id));
-  const status=error?'状态未知':job?(job.stop?'归还中':owner===job.user?'自用':'借用'):c.busy?'队列外占用':reserved?'已预约':'空闲';
+  const status=error?'状态未知':job?(job.return_requested?'请求归还':owner===job.user?'自用':'借用'):c.busy?'队列外占用':reserved?'已预约':'空闲';
   let el=node('article');
-  el.append(row(node('b','GPU '+c.id),node('span',status,'tag '+(error||job?.stop||job?.borrowed.includes(c.id)?'warn':!job?'neutral':''))),
+  el.append(row(node('b','GPU '+c.id),node('span',status,'tag '+(error||job?.return_requested||job?.borrowed.includes(c.id)?'warn':!job?'neutral':''))),
     node('small',c.name.replace('NVIDIA ','')),node('p','卡主 · '+owner),
     node('p',job?job.user+' / '+job.name:c.busy?'检测到外部进程或负载':'—','dim'),
     row(node('strong',c.util+'%'),node('small',c.temp+' °C')),bar(c.used/c.total*100),
@@ -47,39 +49,69 @@ function render(){
   const cell=(s='')=>{let td=node('td',s);tr.append(td);return td};
   cell(j.name).append(node('div',j.id.slice(0,8)+' · '+({owned:'保护',spare:'空闲',borrow:'可借卡'}[j.mode]||'预约'),'dim'));
   cell(j.user);cell(j.cards.length?j.cards.join(', '):'申请 '+(j.minimum<j.count?j.minimum+'–':'')+j.count+' 张');
-  const state=cell(j.stop&&!j.ended?'等待停止':j.state==='reserved'&&j.end<=now?'已结束':labels[j.state]);
+  const state=cell(j.cancel_requested&&!j.ended?'取消中':j.state==='reserved'&&j.end<=now?'已结束':labels[j.state]);
   state.append(node('div',(j.state==='waiting'?'前置 '+j.after.slice(0,8):reasons[j.reason])||(j.state==='failed'?'退出码 '+j.code:''),'dim'));
-  cell(j.ended?date(j.ended):j.stop?'归还 '+date(Math.min(j.stop,j.end)):['waiting','queued'].includes(j.state)?j.minutes+' 分钟':j.state==='reserved'?date(j.start)+' – '+date(j.end):'截止 '+date(Math.min(j.end,j.stop??Infinity)));
+  if(!j.mode)cell(date(j.start)+' – '+date(j.end));
+  else{
+   const live=j.state==='running'&&j.started_at;
+   const actual=j.actual_seconds??(live?Math.max(0,now-j.started_at):null);
+   const t=cell((j.estimated_seconds?'预计 ':'旧时限 ')+span(j.minutes*60));
+   if(actual!==null)t.append(node('div',(live?'已运行 ':'实际 ')+span(actual)+(actual>j.minutes*60?' · 超出预估':'')));
+   else if(j.ended&&j.start&&j.code!=null&&!j.estimated_seconds)t.append(node('div','约 '+span(j.ended-j.start)));
+   if(j.ended)t.append(node('small',date(j.finished_at||j.ended)));
+  }
   const action=cell();
   if(j.user===user&&j.mode&&j.start)action.append(button('日志',async()=>{logID=j.id;$('logText').textContent=await api('logs',{id:j.id});$('logs').showModal()}));
-  if(j.user===user&&tab!==2)action.append(button('取消',()=>change('cancel',j.id,'取消该任务或预约？运行中的任务将整组终止。')));
-  if(j.state==='running'&&j.borrowed.some(i=>owners[user].includes(i)))action.append(button('归还',()=>change('recall',j.id,'请求归还？借用任务将整组停止。')));
+  if(j.user===user&&tab!==2)action.append(button('取消',()=>change('cancel',j.id,j.state==='running'?'确认人工终止运行中的整组进程？此操作无法撤销。':'取消该排队任务或预约？',j.state==='running')));
+  if(j.state==='running'&&j.borrowed.some(i=>owners[user].includes(i)))action.append(button('请求归还',()=>change('recall',j.id,'发送归还请求？运行中的任务会继续。')));
   $('jobs').append(tr);
  }
  $('hint').textContent=list.length?'任务按运行状态和提交时间展示，实际启动顺序取决于归属、预约和空闲卡。':'暂无记录';
- let hours=Object.keys(owners).map(u=>[u,jobs.filter(j=>j.user===u&&j.mode&&j.start).reduce((n,j)=>n+Math.max(0,(j.ended||now)-Math.max(j.start,now-7*86400))*j.count/3600,0)]);
+ let hours=Object.keys(owners).map(u=>[u,jobs.filter(j=>j.user===u&&j.mode&&j.start).reduce((n,j)=>n+Math.max(0,(j.ended||now)-Math.max(j.start,now-7*86400))*j.cards.length/3600,0)]);
  $('hours').replaceChildren();
  for(const [u,h] of hours){
   const w=workers[u];
-  $('hours').append(row(node('p',u+' · '+(w.online?(w.lend?'在线，外借开启':'在线，仅自用'):'离线')),node('b',h>0&&h<0.01?Math.round(h*3600)+' GPU 秒':h.toFixed(2)+' GPUh')),bar(h/Math.max(.001,...hours.map(x=>x[1]))*100));
+  $('hours').append(row(node('p',u+' · '+(w.online?(w.can_lend?'允许外借':w.lend==='auto'?'连续空闲 '+Math.floor(w.idle_seconds/60)+' / '+w.idle_minutes+' 分钟':'仅自用'):'离线')),node('b',h>0&&h<0.01?Math.round(h*3600)+' GPU 秒':h.toFixed(2)+' GPUh')),bar(h/Math.max(.001,...hours.map(x=>x[1]))*100));
  }
- $('policy').textContent='借卡上限 '+data.limit+' 分钟，卡主召回宽限 '+data.grace/60+' 分钟。空闲任务无宽限。';
- for(const k of ['lend','borrow'])$(k).checked=!!workers[user][k];
+ const w=workers[user];
+ $('policy').textContent='卡主优先。单个任务预估超过门槛时需逐项同意。禁止借出会阻止所有新借用，运行中的任务继续执行。';
+ if(!editing){
+  $('lend').value=w.lend==='auto'?'auto':w.lend?'on':'off';
+  $('borrow').checked=!!w.borrow;
+  for(const k of ['idle_minutes','long_minutes'])$(k).value=w[k];
+ }
+ $('requests').replaceChildren();
+ for(const j of data.requests){
+  $('requests').append(row(node('p',j.user+' · '+j.name+' · '+j.count+' 张 · '+span(j.minutes*60)),
+    button('同意本次借卡',()=>change('approve',j.id,'已沟通并同意该任务借用你的卡？'))));
+ }
+ if(!$('recipient').options.length)for(const v of Object.keys(owners))if(v!==user)$('recipient').add(new Option(v,v));
+ $('messages').replaceChildren(...data.messages.slice().reverse().map(m=>node('p',date(m.sent)+' · '+m.sender+' → '+m.recipient+(m.job?' · '+m.job.slice(0,8):'')+'　'+m.body)));
  if(!$('ids').options.length){
   let ids=owners[user];for(let arr of [ids,...ids.map(i=>[i])])$('ids').add(new Option(arr.join(', '),arr.join(',')));
  }
 }
-async function change(op,id,msg){if(!confirm(msg))return;await api(op,{id});await refresh()}
+async function change(op,id,msg,confirm_running=false){if(!confirm(msg))return;await api(op,{id,confirm_running});await refresh()}
 async function refresh(){
  if(remote&&!sessionStorage.getItem('key'))return;
  if(loading)return;loading=true;
  try{data=await api('status');render();if($('logs').open)$('logText').textContent=await api('logs',{id:logID})}
  catch(e){$('notice').textContent='连接异常 · '+e.message}finally{loading=false}
 }
-for(const k of ['lend','borrow'])$(k).onchange=async()=>{
- const enabled=$(k).checked;
- if(!confirm('确认'+(enabled?'开启':'关闭')+(k==='lend'?'空闲外借？关闭时会召回已借出的卡。':'借卡权限？'))){$(k).checked=!enabled;return}
- try{await api('sharing',{[k]:enabled});setTimeout(refresh,3500)}catch(e){alert(e.message)}
+$('sharing').oninput=()=>{editing=true;$('saved').textContent='未保存'};
+$('sharing').onsubmit=async e=>{
+ e.preventDefault();
+ const v=$('lend').value;
+ try{
+  await api('sharing',{lend:v==='auto'?v:v==='on',borrow:$('borrow').checked,
+    idle_minutes:Number($('idle_minutes').value),long_minutes:Number($('long_minutes').value)});
+  $('saved').textContent=' 已保存，下次心跳生效';editing=false;
+ }catch(err){alert(err.message)}
+};
+$('chat').onsubmit=async e=>{
+ e.preventDefault();
+ try{await api('send',{recipient:$('recipient').value,body:$('body').value});$('body').value='';await refresh()}
+ catch(err){alert(err.message)}
 };
 $('reserveBtn').onclick=()=>$('reserve').showModal();
 $('submitBtn').onclick=()=>{
@@ -95,7 +127,7 @@ $('submitBtn').onclick=()=>{
 document.querySelectorAll('[data-close]').forEach(b=>b.onclick=()=>b.closest('dialog').close());
 for(const [id,op] of [['jobForm','submit'],['resForm','reserve']])$(id).onsubmit=async e=>{
  e.preventDefault();let f=e.target,a=Object.fromEntries(new FormData(f));a.minutes=Number(a.minutes);
- if(op==='submit'){a.count=Number(a.count);a.minimum=Number(a.minimum)||a.count;if(a.mode!=='owned'&&!confirm('接受借卡被收回时整组任务终止？'))return}
+ if(op==='submit'){a.count=Number(a.count);a.minimum=Number(a.minimum)||a.count}
  else{a.cards=a.ids.split(',').map(Number);delete a.ids;a.start=Date.parse(a.start)/1000}
  let btn=f.querySelector('.primary');btn.disabled=true;
  try{await api(op,a);f.closest('dialog').close();f.querySelector('.error').textContent='';tab=op==='submit'?0:1;await refresh()}

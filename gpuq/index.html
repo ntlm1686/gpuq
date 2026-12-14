@@ -32,25 +32,30 @@ button.selected{background:#e6f5ef;color:#00654e;border-color:#b9d9cb}.tag{borde
 <div class="actions"><button id="reserveBtn">预约自有卡</button><button class="primary" id="submitBtn">＋ 提交任务</button></div></div>
 <div id="cards"></div>
 <section><div class="row"><div class="tabs" id="tabs"></div><small id="summary"></small></div>
-<div class="scroll"><table><thead><tr><th>任务</th><th>用户</th><th>GPU</th><th>状态</th><th>时间</th><th>操作</th></tr></thead><tbody id="jobs"></tbody></table></div><p class="dim" id="hint"></p></section>
+<div class="scroll"><table><thead><tr><th>任务</th><th>用户</th><th>GPU</th><th>状态</th><th>预计 / 实际</th><th>操作</th></tr></thead><tbody id="jobs"></tbody></table></div><p class="dim" id="hint"></p></section>
 <div class="two"><section><h2>过去 7 天 · 队列分配时长</h2><div id="hours"></div><small>按分配时间累计 GPU 小时，借用不产生债务。</small></section>
-<section><h2>我的共享设置</h2><label><input type="checkbox" id="lend"> 允许对方借用我的空闲卡</label>
-<label><input type="checkbox" id="borrow"> 允许我的可中断任务借用对方的卡</label><p class="dim" id="policy"></p></section></div>
+<section><h2>我的共享设置</h2><form id="sharing">
+<label>外借策略<select id="lend"><option value="auto">两张卡连续空闲后外借</option><option value="on">有空卡即外借</option><option value="off">禁止借出（优先于所有借卡批准）</option></select></label>
+<div class="two"><label>连续空闲（分钟）<input type="number" id="idle_minutes" required min="0"></label><label>超过此时长需同意（分钟）<input type="number" id="long_minutes" required min="0"></label></div>
+<label><input type="checkbox" id="borrow"> 允许我的任务借卡</label>
+<button class="primary">保存设置</button><small id="saved"></small></form><p class="dim" id="policy"></p></section></div>
+<section><h2>协商与消息</h2><div id="requests"></div><div id="messages" style="max-height:240px;overflow:auto;overflow-wrap:anywhere"></div>
+<form id="chat"><label>收件人<select id="recipient"></select></label><label>消息（双方可见）<input id="body" required maxlength="1000" placeholder="例如，预计 16 点结束，可以等到那时吗？"></label><button>发送</button></form></section>
 </main>
 <dialog id="submit"><form id="jobForm"><div class="row"><h2>提交任务</h2><button type="button" data-close>关闭</button></div>
-<p class="dim">每次只提交一次独立训练或评测。多个独立实验直接分别提交，启动前自动重新查卡。不可拆分的长训练请按实际耗时预留时限。</p>
+<p class="dim">每次只提交一次独立训练或评测。多个独立实验直接分别提交，启动前自动重新查卡。不可拆分的长训练请如实估时并提前沟通。</p>
 <details><summary>可选 · 依赖其他任务的输出</summary><label>前置任务（成功后重新排队）<select id="after" name="after"><option value="">无，立即排队</option></select></label></details>
 <label>任务名称（双方可见）<input name="name" required maxlength="90" placeholder="Model evaluation"></label>
 <label>工作目录<input name="cwd" required value="~"></label>
 <label>Shell 命令<textarea name="command" rows="4" required placeholder="使用环境中 Python 的绝对路径"></textarea></label>
-<div class="two"><label>目标卡数<input name="count" type="number" min="1" max="4" value="1" required></label><label>最长运行时间（分钟）<input name="minutes" type="number" min="1" value="60" required></label></div>
-<label>最少卡数（留空则固定卡数）<input type="number" min="1" max="4" name="minimum" placeholder="弹性任务请读取 GPUQ_NGPUS"></label><label>调度策略<select name="mode"><option value="owned">保护 · 仅限自有卡</option><option value="borrow">可借卡 · 宽限期后终止整组</option><option value="spare">空闲任务 · 可立即中断</option></select></label>
-<p class="dim">以自己的 Linux 账号运行。到时终止整个任务，不自动保存训练状态。请使用前台命令，不要覆盖 CUDA_VISIBLE_DEVICES。</p>
+<div class="two"><label>目标卡数<input name="count" type="number" min="1" max="4" value="1" required></label><label>预计运行时间（分钟）<input name="minutes" type="number" min="1" value="60" required></label></div>
+<label>最少卡数（留空则固定卡数）<input type="number" min="1" max="4" name="minimum" placeholder="弹性任务请读取 GPUQ_NGPUS"></label><label>调度策略<select name="mode"><option value="owned">保护 · 仅限自有卡</option><option value="borrow">可借卡 · 优先自有卡</option><option value="spare">空闲任务 · 最低优先级</option></select></label>
+<p class="dim">以自己的 Linux 账号运行。超出预估或卡主请求归还时，任务仍继续运行。请使用前台命令，不要覆盖 CUDA_VISIBLE_DEVICES。</p>
 <p class="error"></p><button class="primary">确认提交</button></form></dialog>
 <dialog id="reserve"><form id="resForm"><div class="row"><h2>预约自有 GPU</h2><button type="button" data-close>关闭</button></div>
 <label>物理卡号<select name="ids" id="ids"></select></label>
 <label>开始时间（浏览器本地）<input name="start" type="datetime-local" required></label>
 <label>时长（分钟）<input name="minutes" type="number" min="1" value="60" required></label>
-<p class="dim">预约期间停止外借。不会中断你自己的任务或队列外进程。</p><p class="error"></p><button class="primary">确认预约</button></form></dialog>
+<p class="dim">预约仅阻止新借用，已在运行的任务会继续。</p><p class="error"></p><button class="primary">确认预约</button></form></dialog>
 <dialog id="logs"><div class="row"><h2>日志 · 最近 64 KiB</h2><button data-close>关闭</button></div><pre id="logText"></pre></dialog>
 <script src="/app.js"></script></html>

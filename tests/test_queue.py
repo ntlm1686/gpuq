@@ -21,7 +21,7 @@ class TestQueue(unittest.TestCase):
         self.poll('b')
 
     def poll(self,u,lend=True,borrow=True):
-        return self.q.handle(u,dict(op='poll',ready=list(self.q.items),lend=lend,borrow=borrow),self.t)
+        return self.q.handle(u,dict(op='poll',protocol=2,ready=list(self.q.items),lend=lend,borrow=borrow),self.t)
 
     def add(self,u,n=1,mode='owned',m=60,**kw):
         return self.q.handle(u,dict(op='submit',name='trial',id=str(uuid4()),count=n,
@@ -49,7 +49,6 @@ class TestQueue(unittest.TestCase):
         self.assertFalse(self.poll('a'))
         with self.assertRaises(ValueError):self.q.handle('b',dict(op='cancel',id=j['id']),self.t)
         with self.assertRaises(ValueError):self.add('a',3)
-        with self.assertRaises(ValueError):self.add('a',4,'borrow',361)
         with self.assertRaises(ValueError):self.poll('stranger')
 
     def test_recall_only_when_needed(self):
@@ -57,10 +56,10 @@ class TestQueue(unittest.TestCase):
         self.poll('a')
         self.add('b')
         self.poll('b')
-        self.assertNotIn('stop',j)
+        self.assertNotIn('return_requested',j)
         self.add('b')
         self.poll('b')
-        self.assertEqual(j['stop'],self.t+self.cfg['grace_seconds'])
+        self.assertEqual(j['return_requested'],self.t)
         self.assertEqual(len(self.poll('b')),1)
         self.q.handle('a',dict(op='finish',id=j['id'],code=-15,stopped=True),self.t)
         self.assertEqual(len(self.poll('b')),2)
@@ -69,7 +68,7 @@ class TestQueue(unittest.TestCase):
         j=self.add('a',4,'spare')
         self.poll('a')
         self.q.handle('b',dict(op='recall',id=j['id']),self.t)
-        self.assertEqual(j['stop'],self.t)
+        self.assertEqual(j['return_requested'],self.t)
 
     def test_external_and_stale(self):
         j=self.add('a',2)
@@ -138,7 +137,7 @@ class TestQueue(unittest.TestCase):
         j=self.add('b',4,'borrow')
         self.poll('b')
         self.q.handle('a',dict(op='reserve',start=self.t+300,minutes=60,cards=[3]),self.t)
-        self.assertEqual(j['stop'],self.t+300-self.cfg['terminate_seconds'])
+        self.assertEqual(j['return_requested'],self.t)
 
     def test_disabled_lending_recalls_existing(self):
         j=self.add('a',3,'borrow')
@@ -226,10 +225,10 @@ class TestQueue(unittest.TestCase):
         other=self.add('b',3,'borrow')
         self.poll('b')
         self.assertTrue(self.confirm(other))
-        self.assertNotIn('stop',other)
+        self.assertNotIn('return_requested',other)
         self.finish(j)
         self.poll('a')
-        self.assertIn('stop',other)
+        self.assertIn('return_requested',other)
 
     def test_direct_submissions_are_independent(self):
         jobs=[self.add('a',2) for _ in range(4)]
@@ -249,3 +248,91 @@ class TestQueue(unittest.TestCase):
         self.assertEqual(self.poll('a'),[a,b])
         self.assertEqual(a['cards'],[2])
         self.assertEqual(b['cards'],[3])
+
+    def test_idle_pair(self):
+        self.poll('b',lend='auto')
+        self.add('a',4,'borrow')
+        for elapsed in (0,1799,1800):
+            self.t=self.q.updated=10000+elapsed
+            self.poll('b',lend='auto')
+            self.assertEqual(bool(self.poll('a')),elapsed==1800)
+        j=self.q.active()[0]
+        self.assertTrue(self.confirm(j))
+        self.finish(j)
+        self.add('a',3,'borrow')
+        self.assertFalse(self.poll('a'))
+        self.t=self.q.updated=self.t+1800
+        self.q.cards[1]['busy']=True
+        self.poll('b',lend='auto')
+        self.assertFalse(self.poll('a'))
+        self.q.cards[1]['busy']=False
+        self.assertFalse(self.poll('a'))
+
+    def test_negotiation(self):
+        j=self.add('a',4,'borrow',361)
+        self.assertFalse(self.poll('a'))
+        self.assertEqual(self.q.handle('b',dict(op='status'),self.t)['requests'],[j])
+        with self.assertRaises(ValueError):self.q.handle('a',dict(op='approve',id=j['id']),self.t)
+        self.q.handle('b',dict(op='approve',id=j['id']),self.t)
+        self.assertEqual(self.poll('a'),[j])
+        self.finish(j)
+        self.assertEqual(self.add('a',4,'borrow',360),self.poll('a')[0])
+
+    def test_custom(self):
+        j=self.add('a',4,'borrow',50)
+        self.q.handle('b',dict(op='poll',protocol=2,ready=[],lend='auto',idle_minutes=0,long_minutes=49),self.t)
+        self.assertFalse(self.poll('a'))
+        self.q.handle('b',dict(op='poll',protocol=2,ready=[],lend='auto',idle_minutes=0,long_minutes=50),self.t)
+        self.assertEqual(self.poll('a'),[j])
+
+    def test_overrun(self):
+        j=self.add('a',4,'borrow',1)
+        self.poll('a')
+        self.assertTrue(self.confirm(j))
+        self.t=self.q.updated=self.t+7200
+        owner=self.add('b',2)
+        self.poll('b')
+        self.assertEqual(self.poll('a'),[j])
+        self.assertIn('return_requested',j)
+        self.assertNotIn('stop',j)
+        self.assertNotIn('cancel_requested',j)
+        with self.assertRaises(ValueError):self.q.handle('a',dict(op='cancel',id=j['id']),self.t)
+        self.q.handle('a',dict(op='finish',id=j['id'],code=0,actual_seconds=7199.4),self.t)
+        self.assertEqual((j['state'],j['estimated_seconds'],j['actual_seconds']),('done',60,7199.4))
+        self.assertEqual(self.poll('b'),[owner])
+
+    def test_messages(self):
+        msg=dict(op='send',recipient='b',body='ETA?',sender='b')
+        ack=self.q.handle('a',msg,self.t)
+        q=Queue(self.cfg,self.path)
+        self.addCleanup(q.db.close)
+        self.assertEqual(q.handle('b',dict(op='messages'),self.t)[0]['sender'],'a')
+        self.assertFalse(q.handle('b',dict(op='messages',after=ack['id']),self.t))
+        with self.assertRaises(ValueError):q.handle('b',msg,self.t)
+
+    def test_owner_block_overrides_idle_and_prior_approval(self):
+        j=self.add('a',4,'borrow',480)
+        self.q.handle('b',dict(op='approve',id=j['id']),self.t)
+        self.t=self.q.updated=self.t+1801
+        self.poll('b',lend=False)
+        self.assertFalse(self.poll('a'))
+        self.assertFalse(self.q.policy('b',self.t)['can_lend'])
+        self.poll('b',lend='auto')
+        self.assertEqual(self.poll('a'),[j])
+        self.poll('b',lend=False)
+        self.assertFalse(self.confirm(j))
+        self.assertEqual(j['state'],'queued')
+
+    def test_block_during_run(self):
+        j=self.add('a',4,'borrow')
+        self.poll('a')
+        self.assertTrue(self.confirm(j))
+        self.poll('b',lend=False)
+        self.assertEqual(self.poll('a'),[j])
+        self.assertNotIn('cancel_requested',j)
+        self.assertNotIn('stop',j)
+        self.finish(j)
+        self.add('a',4,'borrow')
+        self.assertFalse(self.poll('a'))
+        owner=self.add('b',2)
+        self.assertEqual(self.poll('b',lend=False),[owner])
