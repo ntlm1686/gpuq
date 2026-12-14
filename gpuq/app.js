@@ -20,6 +20,25 @@ const reasons={'Awaiting owner approval':'等待长任务借卡同意','Predeces
 function button(text,fn){
  let b=node('button',text);b.onclick=async()=>{try{b.disabled=true;await fn()}catch(e){alert(e.message)}finally{b.disabled=false}};return b
 }
+function sharingStatus({workers,owners,cards,jobs,now,error},u){
+ const w=workers[u],ids=owners[u];
+ const running=jobs.filter(j=>j.state==='running');
+ const available=ids.filter(i=>cards.some(c=>c.id===i&&!c.busy)&&!running.some(j=>j.cards.includes(i)));
+ const free=available.filter(i=>!jobs.some(j=>j.state==='reserved'&&j.start<=now&&now<j.end&&j.cards.includes(i)));
+ const demand=jobs.filter(j=>j.user===u&&j.state==='queued'&&j.mode!=='spare'&&j.minimum<=ids.length)
+                  .reduce((n,j)=>n+j.minimum,0);
+ const count=Math.max(0,free.length-demand);
+ const remaining=Math.max(0,w.idle_minutes*60-w.idle_seconds);
+ const status=error?'监控异常':!w.online?'离线，暂停外借':!w.lend?'禁止借出':
+   !available.length?'全部占用':!free.length?'空闲卡已预约':!count?'卡主排队优先':
+   w.can_lend?'可外借 '+count+' 张':available.length<ids.length?'等待整组空闲':
+   remaining?'还需空闲 '+span(remaining):'等待调度确认';
+ const policy=w.lend==='auto'?'自动外借 · 空闲 '+w.idle_minutes+' 分钟后开放':w.lend?'空闲即外借':'已关闭外借';
+ const detail=w.online?policy+' · 借入'+(w.borrow?'开启':'关闭'):'Worker 未连接，无法确认共享设置';
+ const loans=running.filter(j=>j.borrowed.some(i=>ids.includes(i))).map(j=>
+    'GPU '+j.borrowed.filter(i=>ids.includes(i)).join(', ')+' 借给 '+j.user+(j.return_requested?'（已请求归还）':''));
+ return {status,detail,loans,open:!error&&w.can_lend&&count>0};
+}
 function render(){
  const {owners,workers,now,jobs,user,cards,error}=data;
  $('me').textContent=user+'  ·  GPU '+owners[user].join(' / ');
@@ -38,6 +57,15 @@ function render(){
     row(node('strong',c.util+'%'),node('small',c.temp+' °C')),bar(c.used/c.total*100),
     node('small',(c.used/1024).toFixed(1)+' / '+(c.total/1024).toFixed(1)+' GiB 显存'));
   $('cards').append(el);
+ }
+ $('sharingStatus').replaceChildren();
+ for(const u of Object.keys(owners)){
+  const {status,detail,loans,open}=sharingStatus(data,u);
+  const panel=node('section');
+  panel.append(row(node('b',u+(u===user?'（我）':'')+' · GPU '+owners[u].join(' / ')),
+    node('span',status,'tag '+(open?'':loans.length?'warn':'neutral'))),node('p',detail,'dim'));
+  if(loans.length)panel.append(node('p',loans.join(' · ')));
+  $('sharingStatus').append(panel);
  }
  $('tabs').replaceChildren(...tabs.map((t,i)=>{let b=button(t,()=>{tab=i;render()});b.className=i===tab?'selected':'';return b}));
  const active=jobs.filter(j=>['waiting','queued','running'].includes(j.state));
@@ -70,8 +98,7 @@ function render(){
  let hours=Object.keys(owners).map(u=>[u,jobs.filter(j=>j.user===u&&j.mode&&j.start).reduce((n,j)=>n+Math.max(0,(j.ended||now)-Math.max(j.start,now-7*86400))*j.cards.length/3600,0)]);
  $('hours').replaceChildren();
  for(const [u,h] of hours){
-  const w=workers[u];
-  $('hours').append(row(node('p',u+' · '+(w.online?(w.can_lend?'允许外借':w.lend==='auto'?'连续空闲 '+Math.floor(w.idle_seconds/60)+' / '+w.idle_minutes+' 分钟':'仅自用'):'离线')),node('b',h>0&&h<0.01?Math.round(h*3600)+' GPU 秒':h.toFixed(2)+' GPUh')),bar(h/Math.max(.001,...hours.map(x=>x[1]))*100));
+  $('hours').append(row(node('p',u),node('b',h>0&&h<0.01?Math.round(h*3600)+' GPU 秒':h.toFixed(2)+' GPUh')),bar(h/Math.max(.001,...hours.map(x=>x[1]))*100));
  }
  const w=workers[user];
  $('policy').textContent='卡主优先。单个任务预估超过门槛时需逐项同意。禁止借出会阻止所有新借用，运行中的任务继续执行。';
@@ -95,7 +122,7 @@ async function refresh(){
  if(remote&&!sessionStorage.getItem('key'))return;
  if(loading)return;loading=true;
  try{data=await api('status');render();if($('logs').open)$('logText').textContent=await api('logs',{id:logID})}
- catch(e){$('notice').textContent='连接异常 · '+e.message}finally{loading=false}
+ catch(e){$('sharingStatus').textContent='连接中断，共享状态未知';$('notice').textContent='连接异常 · '+e.message}finally{loading=false}
 }
 $('sharing').oninput=()=>{editing=true;$('saved').textContent='未保存'};
 $('sharing').onsubmit=async e=>{
