@@ -1,0 +1,4 @@
+interface:
+  display_name: "GPUQ"
+  short_description: "Plan and queue GPU jobs on a shared host with owner priority"
+  default_prompt: "Use $gpuq to check the local GPU queue and submit each independent experiment separately."

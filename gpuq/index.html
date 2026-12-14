@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="zh"><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>GPUQ · 共享计算</title>
+<style>
+@font-face{font-family:LocalSC;src:url('/noto-sc.woff2') format('woff2');font-display:swap}
+:root{--ink:#152a3a;--green:#067663;--muted:#607483;--line:#dce5e9}
+*{box-sizing:border-box}body{margin:0;color:var(--ink);background:#f3f6f8;font:14px/1.55 system-ui,LocalSC,sans-serif}
+header{background:#102937;color:white}header>div,main{width:min(1180px,94vw);margin:auto}
+header>div,.row{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+header>div{padding:19px 0}.logo{font:bold 23px monospace;letter-spacing:-1px;color:#8ce6c7}main{padding:26px 0 60px}h1,h2,p{margin:0}h1{font-size:24px}h2{font-size:17px}small,.dim{color:var(--muted);font-size:13px}
+#cards,.two{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin:16px 0}.two{grid-template-columns:1fr 1fr}
+section,article,dialog{background:white;border-radius:14px;border:1px solid var(--line);padding:19px;min-width:0}
+article b{font:600 18px monospace}article p{margin-top:12px;overflow-wrap:anywhere}strong{font-size:21px}
+button,input,select,textarea{font:inherit;border-radius:8px;padding:8px 12px;border:1px solid #c8d5db;color:inherit;background:white}
+button{cursor:pointer;font-weight:550}button:hover{border-color:var(--green);color:var(--green)}button.primary{background:var(--green);border-color:var(--green);color:white}button:disabled{opacity:.5;cursor:default}
+button.selected{background:#e6f5ef;color:#00654e;border-color:#b9d9cb}.tag{border-radius:6px;font-size:12px;background:#e6f5ef;color:#00654e;padding:4px 8px}.warn{background:#fff1d5;color:#875000}.neutral{background:#e9eef5;color:#455e75}
+.bar{height:7px;border-radius:9px;background:#e8eef1;margin:8px 0;overflow:hidden}.bar i{background:#1a9d87;display:block;height:100%}
+.tabs{display:flex;gap:6px;flex-wrap:wrap}.scroll{overflow:auto}table{border-collapse:collapse;width:100%;margin:12px 0}td,th{padding:12px 7px;text-align:left;border-bottom:1px solid var(--line);white-space:nowrap}td:first-child{max-width:250px;white-space:normal;overflow-wrap:anywhere}th{font-size:13px;color:var(--muted);font-weight:500}td button{padding:4px 8px;margin:2px}
+#notice{margin-bottom:12px;color:#9c411e}label{display:block;margin:13px 0}input:not([type=checkbox]),textarea,select{display:block;margin-top:4px;width:100%}textarea,pre{font:13px/1.6 monospace,LocalSC}pre{overflow:auto;color:#d1efea;background:#102937;padding:16px;max-height:60vh;white-space:pre-wrap}dialog{width:min(540px,96vw);color:var(--ink)}dialog::backdrop{background:#10293770}#logs{width:min(900px,96vw)}.empty{padding:32px;text-align:center;color:var(--muted)}.actions{display:flex;gap:10px}
+@media(max-width:900px){#cards{grid-template-columns:1fr 1fr}}@media(max-width:620px){.two,#cards{grid-template-columns:1fr}section,article{padding:14px}}
+</style>
+<header><div><span class="logo">GPUQ</span><span>GPU 共享队列</span><span id="me">连接中</span><button id="logout" style="color:var(--ink)" hidden>退出</button></div></header>
+<section id="access" style="max-width:460px;margin:9vh auto" hidden>
+<h1>登录 GPUQ</h1>
+<p class="dim">在服务器用自己的账号运行下方命令。核对浏览器证书的 SHA-256 指纹后输入一次性登录码。</p>
+<pre>gpuq login</pre>
+<form id="login"><label>登录码 · 5 分钟内有效<input type="password" id="code" autocomplete="one-time-code" required maxlength="100"></label>
+<p id="loginError" role="alert"></p><button class="primary">登录</button></form></section>
+<main hidden>
+<div id="notice" role="alert"></div>
+<div class="row"><div><h1>计算资源</h1><p id="stamp" class="dim"></p></div>
+<div class="actions"><button id="reserveBtn">预约自有卡</button><button class="primary" id="submitBtn">＋ 提交任务</button></div></div>
+<div id="cards"></div>
+<section><div class="row"><div class="tabs" id="tabs"></div><small id="summary"></small></div>
+<div class="scroll"><table><thead><tr><th>任务</th><th>用户</th><th>GPU</th><th>状态</th><th>时间</th><th>操作</th></tr></thead><tbody id="jobs"></tbody></table></div><p class="dim" id="hint"></p></section>
+<div class="two"><section><h2>过去 7 天 · 队列分配时长</h2><div id="hours"></div><small>按分配时间累计 GPU 小时，借用不产生债务。</small></section>
+<section><h2>我的共享设置</h2><label><input type="checkbox" id="lend"> 允许对方借用我的空闲卡</label>
+<label><input type="checkbox" id="borrow"> 允许我的可中断任务借用对方的卡</label><p class="dim" id="policy"></p></section></div>
+</main>
+<dialog id="submit"><form id="jobForm"><div class="row"><h2>提交任务</h2><button type="button" data-close>关闭</button></div>
+<p class="dim">每次只提交一次独立训练或评测。多个独立实验直接分别提交，启动前自动重新查卡。不可拆分的长训练请按实际耗时预留时限。</p>
+<details><summary>可选 · 依赖其他任务的输出</summary><label>前置任务（成功后重新排队）<select id="after" name="after"><option value="">无，立即排队</option></select></label></details>
+<label>任务名称（双方可见）<input name="name" required maxlength="90" placeholder="Model evaluation"></label>
+<label>工作目录<input name="cwd" required value="~"></label>
+<label>Shell 命令<textarea name="command" rows="4" required placeholder="使用环境中 Python 的绝对路径"></textarea></label>
+<div class="two"><label>目标卡数<input name="count" type="number" min="1" max="4" value="1" required></label><label>最长运行时间（分钟）<input name="minutes" type="number" min="1" value="60" required></label></div>
+<label>最少卡数（留空则固定卡数）<input type="number" min="1" max="4" name="minimum" placeholder="弹性任务请读取 GPUQ_NGPUS"></label><label>调度策略<select name="mode"><option value="owned">保护 · 仅限自有卡</option><option value="borrow">可借卡 · 宽限期后终止整组</option><option value="spare">空闲任务 · 可立即中断</option></select></label>
+<p class="dim">以自己的 Linux 账号运行。到时终止整个任务，不自动保存训练状态。请使用前台命令，不要覆盖 CUDA_VISIBLE_DEVICES。</p>
+<p class="error"></p><button class="primary">确认提交</button></form></dialog>
+<dialog id="reserve"><form id="resForm"><div class="row"><h2>预约自有 GPU</h2><button type="button" data-close>关闭</button></div>
+<label>物理卡号<select name="ids" id="ids"></select></label>
+<label>开始时间（浏览器本地）<input name="start" type="datetime-local" required></label>
+<label>时长（分钟）<input name="minutes" type="number" min="1" value="60" required></label>
+<p class="dim">预约期间停止外借。不会中断你自己的任务或队列外进程。</p><p class="error"></p><button class="primary">确认预约</button></form></dialog>
+<dialog id="logs"><div class="row"><h2>日志 · 最近 64 KiB</h2><button data-close>关闭</button></div><pre id="logText"></pre></dialog>
+<script src="/app.js"></script></html>

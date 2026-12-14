@@ -1,0 +1,13 @@
+{
+  "owners": {"alice": [0, 1], "bob": [2, 3]},
+  "coordinator": "alice",
+  "socket": "/tmp/gpuq-alice.sock",
+  "state_dir": "/var/tmp",
+  "https_host": "",
+  "grace_seconds": 900,
+  "terminate_seconds": 30,
+  "borrow_limit_minutes": 360,
+  "idle_memory_mib": 256,
+  "poll_seconds": 3,
+  "ports": {"alice": 9101, "bob": 9102}
+}

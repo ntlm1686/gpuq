@@ -1,0 +1,5 @@
+#!/bin/bash
+set -eu
+root=$(dirname "$(readlink -f "$0")")
+export PYTHONPATH="$root"
+exec /usr/bin/python3 -P -B -m gpuq "$@"
