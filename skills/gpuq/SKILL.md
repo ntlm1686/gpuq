@@ -5,7 +5,7 @@ description: Coordinate GPU work on a shared Linux machine through the local gpu
 
 # GPUQ on a shared host
 
-Run `hostname -s` and `gpuq check` in the project working directory. If the executable is missing from PATH, try `~/.local/bin/gpuq` or `~/Code/gpuq/gpuqctl`. Use the current Linux account. Commands talk to a local Unix socket and need no browser credentials. Never print login codes or private links in a report.
+Run `hostname -s` and `gpuq check` in the project working directory. If the executable is missing from PATH, try `~/.local/bin/gpuq` or `~/gpuq/gpuqctl`. Use the current Linux account. Commands talk to a local Unix socket and need no browser credentials. Never print login codes or private links in a report.
 
 ## Plan the work
 

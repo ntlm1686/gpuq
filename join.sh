@@ -3,7 +3,7 @@
 set -euo pipefail
 umask 077
 source_dir=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
-dest="$HOME/Code/gpuq"
+dest="$HOME/gpuq"
 case "${1:-}" in
   --no-start|'') ;;
   *) echo 'Usage: bash join.sh [--no-start]' >&2; exit 2;;
@@ -18,8 +18,7 @@ if [[ -e "$dest" || -L "$dest" ]]; then
     fi
     echo "Using your existing copy in $dest"
 else
-    mkdir -p "$HOME/Code"
-    tmp=$(mktemp -d "$HOME/Code/.gpuq-XXXXXXXX")
+    tmp=$(mktemp -d "$HOME/.gpuq-XXXXXXXX")
     (
         cd "$source_dir"
         mkdir -p "$tmp/gpuq" "$tmp/skills/gpuq/agents" "$tmp/bin"

@@ -11,8 +11,8 @@ Requirements include Linux, Python 3.12, NVIDIA drivers with `nvidia-smi`, Bash,
 Each participant should work from a trusted copy of the code. On the coordinator account:
 
 ```bash
-git clone https://github.com/ntlm1686/gpuq.git ~/Code/gpuq
-cd ~/Code/gpuq
+git clone https://github.com/ntlm1686/gpuq.git ~/gpuq
+cd ~/gpuq
 cp config.example.json config.json
 ```
 
