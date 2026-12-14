@@ -24,6 +24,7 @@ button.selected{background:#e6f5ef;color:#00654e;border-color:#b9d9cb}.tag{borde
 <h1>登录 GPUQ</h1>
 <p class="dim">在服务器用自己的账号运行下方命令。核对浏览器证书的 SHA-256 指纹后输入一次性登录码。</p>
 <pre>gpuq login</pre>
+<details><summary>找不到 gpuq 命令？</summary><p>已安装 CLI 时可运行 <code>~/.local/bin/gpuq login</code>。未安装 CLI 时，请进入 GPUQ 项目根目录运行 <code>./gpuqctl login</code>。</p></details>
 <form id="login"><label>登录码 · 5 分钟内有效<input type="password" id="code" autocomplete="one-time-code" required maxlength="100"></label>
 <p id="loginError" role="alert"></p><button class="primary">登录</button></form></section>
 <main hidden>
