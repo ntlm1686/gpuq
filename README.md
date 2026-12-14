@@ -49,7 +49,7 @@ Use foreground commands and absolute executable paths. The worker supplies the e
 
 Each owner can set `gpuq share --lend auto --idle 30m --long 6h` or edit minutes on the dashboard. Auto lending starts after continuous inactivity across the entire group. External work and telemetry loss reset the timer. Use `--lend on` for immediate lending or `--lend off` to opt out. Borrowing defaults off. Enable it with `gpuq share --borrow on`. Both workers must be online and updated. Owned jobs use local cards, borrow jobs prefer them and spare jobs run last.
 
-A single job estimated above the lender's threshold requires approval before borrowing. Check `gpuq inbox`, coordinate with `gpuq send USER "text" --job UUID` and approve with `gpuq approve UUID`. The dashboard shows the latest 50 messages. Poll `gpuq messages --after ID --wait 60` with the last message ID for up to 100 more. Messages are stored by the coordinator and require an active reader.
+A single job estimated above the lender's threshold requires approval before borrowing. Check `gpuq inbox`, coordinate with `gpuq send USER "text" --job UUID` and approve with `gpuq approve UUID`. The dashboard shows approval requests. Only the CLI inbox displays recent messages. Poll `gpuq messages --after ID --wait 60` with the last message ID for up to 100 more. Messages are stored by the coordinator and require an active reader.
 
 ```bash
 gpuq submit --name elastic --mode borrow --min-gpus 2 --gpus 4 --estimate 2h -- \

@@ -40,8 +40,7 @@ button.selected{background:#e6f5ef;color:#00654e;border-color:#b9d9cb}.tag{borde
 <div class="two"><label>连续空闲（分钟）<input type="number" id="idle_minutes" required min="0"></label><label>超过此时长需同意（分钟）<input type="number" id="long_minutes" required min="0"></label></div>
 <label><input type="checkbox" id="borrow"> 允许我的任务借卡</label>
 <button class="primary">保存设置</button><small id="saved"></small></form><p class="dim" id="policy"></p></section></div>
-<section><h2>协商与消息</h2><div id="requests"></div><div id="messages" style="max-height:240px;overflow:auto;overflow-wrap:anywhere"></div>
-<form id="chat"><label>收件人<select id="recipient"></select></label><label>消息（双方可见）<input id="body" required maxlength="1000" placeholder="例如，预计 16 点结束，可以等到那时吗？"></label><button>发送</button></form></section>
+<section id="approvalPanel" hidden><h2>待确认的借卡申请</h2><div id="requests"></div></section>
 </main>
 <dialog id="submit"><form id="jobForm"><div class="row"><h2>提交任务</h2><button type="button" data-close>关闭</button></div>
 <p class="dim">每次只提交一次独立训练或评测。多个独立实验直接分别提交，启动前自动重新查卡。不可拆分的长训练请如实估时并提前沟通。</p>

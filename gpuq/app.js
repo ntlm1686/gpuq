@@ -80,13 +80,12 @@ function render(){
   $('borrow').checked=!!w.borrow;
   for(const k of ['idle_minutes','long_minutes'])$(k).value=w[k];
  }
+ $('approvalPanel').hidden=!data.requests.length;
  $('requests').replaceChildren();
  for(const j of data.requests){
   $('requests').append(row(node('p',j.user+' · '+j.name+' · '+j.count+' 张 · '+span(j.minutes*60)),
     button('同意本次借卡',()=>change('approve',j.id,'已沟通并同意该任务借用你的卡？'))));
  }
- if(!$('recipient').options.length)for(const v of Object.keys(owners))if(v!==user)$('recipient').add(new Option(v,v));
- $('messages').replaceChildren(...data.messages.slice().reverse().map(m=>node('p',date(m.sent)+' · '+m.sender+' → '+m.recipient+(m.job?' · '+m.job.slice(0,8):'')+'　'+m.body)));
  if(!$('ids').options.length){
   let ids=owners[user];for(let arr of [ids,...ids.map(i=>[i])])$('ids').add(new Option(arr.join(', '),arr.join(',')));
  }
@@ -107,11 +106,6 @@ $('sharing').onsubmit=async e=>{
     idle_minutes:Number($('idle_minutes').value),long_minutes:Number($('long_minutes').value)});
   $('saved').textContent=' 已保存，下次心跳生效';editing=false;
  }catch(err){alert(err.message)}
-};
-$('chat').onsubmit=async e=>{
- e.preventDefault();
- try{await api('send',{recipient:$('recipient').value,body:$('body').value});$('body').value='';await refresh()}
- catch(err){alert(err.message)}
 };
 $('reserveBtn').onclick=()=>$('reserve').showModal();
 $('submitBtn').onclick=()=>{
