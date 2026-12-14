@@ -11,12 +11,12 @@ const node=(tag,text='',cls='')=>{const el=document.createElement(tag);el.textCo
 function row(...items){let r=node('div','','row');r.append(...items);return r}
 function bar(percent){let b=node('div','','bar'),i=node('i');i.style.width=Math.min(100,percent)+'%';b.append(i);return b}
 const date=t=>new Date(t*1000).toLocaleString('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'});
-let editing=false,baseline={};
+let editing=false,baseline={},saving=false,revision=0,historyPage=0;
 const span=s=>s<60?s.toFixed(1)+' 秒':(s>=3600?Math.floor(s/3600)+' 小时 ':'')+Math.floor(s%3600/60)+' 分 '+Math.floor(s%60)+' 秒';
 let tab=0,data,logID,loading=false;
 const tabs=['运行与排队','预约','历史'];
 const labels={waiting:'等待前置',skipped:'已跳过',queued:'排队',running:'运行中',reserved:'预约',done:'完成',failed:'失败',cancelled:'已取消',stopped:'已中断'};
-const reasons={'Invalid launch spec':'启动文件无效，已跳过','Reservation conflict':'预计运行时间与预约冲突','Waiting for telemetry':'等待监控恢复','Exited before cancellation':'取消生效前已退出','Check supervisor':'监督进程异常，请人工核查','Borrowing disabled':'借入已关闭','Launch spec missing':'缺少启动文件，已跳过调度','Pending launch':'等待启动确认','Launching':'正在启动','Awaiting owner approval':'等待长任务借卡同意','Predecessor did not succeed':'前置任务未成功','Rechecking GPUs':'重新检查设备','Waiting for lending or capacity':'等待借用授权或空闲卡','Worker offline':'用户端离线','Waiting for own GPUs':'等待自有卡','Ready':'可启动','Owner request':'卡主请求归还','Owner demand':'卡主有任务','Owner reservation':'卡主预约','Owner disabled lending':'已关闭外借','Time limit':'达到时限','Cancelled':'取消任务'};
+const reasons={'Launch retry delayed':'本地启动失败，两分钟后重试','Invalid launch spec':'启动文件无效，已跳过','Reservation conflict':'预计运行时间与预约冲突','Waiting for telemetry':'等待监控恢复','Exited before cancellation':'取消生效前已退出','Check supervisor':'监督进程异常，请人工核查','Borrowing disabled':'借入已关闭','Launch spec missing':'缺少启动文件，已跳过调度','Pending launch':'等待启动确认','Launching':'正在启动','Awaiting owner approval':'等待长任务借卡同意','Predecessor did not succeed':'前置任务未成功','Rechecking GPUs':'重新检查设备','Waiting for lending or capacity':'等待借用授权或空闲卡','Worker offline':'用户端离线','Waiting for own GPUs':'等待自有卡','Ready':'可启动','Owner request':'卡主请求归还','Owner demand':'卡主有任务','Owner reservation':'卡主预约','Owner disabled lending':'已关闭外借','Time limit':'达到时限','Cancelled':'取消任务'};
 function button(text,fn){
  let b=node('button',text);b.onclick=async()=>{try{b.disabled=true;await fn()}catch(e){alert(e.message)}finally{b.disabled=false}};return b
 }
@@ -29,7 +29,7 @@ function sharingStatus({workers,owners,cards,jobs,now,error},u){
   available:'可整组外借 '+(w.lendable||[]).length+' 张'};
  const status=states[w.availability]||'等待调度确认';
  const policy=w.lend==='auto'?'自动外借 · 空闲 '+w.idle_minutes+' 分钟后开放':w.lend?'整组空闲即外借':'已关闭外借';
- const detail=w.online?policy+(w.next_reservation?' · 下次预约 '+date(w.next_reservation):'')+' · 借入'+(w.borrow?'开启':'关闭'):'Worker 未连接，无法确认共享设置';
+ const detail=w.settings_error?'共享设置异常，已暂停借入和外借':w.online?policy+(w.next_reservation?' · 下次预约 '+date(w.next_reservation):'')+' · 借入'+(w.borrow?'开启':'关闭'):'Worker 未连接，无法确认共享设置';
  const loans=running.filter(j=>j.borrowed.some(i=>ids.includes(i))).map(j=>
     'GPU '+j.borrowed.filter(i=>ids.includes(i)).join(', ')+' 借给 '+j.user+(j.return_requested?'（已请求归还）':''));
  return {status,detail,loans,open:!error&&w.can_lend&&w.lendable?.length>0};
@@ -66,6 +66,13 @@ function render(){
  const active=jobs.filter(j=>['waiting','queued','running'].includes(j.state));
  const list=tab===0?active.sort((a,b)=>Number(b.state==='running')-Number(a.state==='running')):tab===1?jobs.filter(j=>j.state==='reserved'&&j.end>now):jobs.filter(j=>j.ended||j.state==='reserved'&&j.end<=now).reverse();
  $('summary').textContent=list.length+' 项';
+ if(tab===2){
+  const pages=Math.max(1,Math.ceil(data.history_count/100));
+  const back=button('上一页',async()=>{historyPage=Math.max(0,data.page-1);await refresh()});
+  const next=button('下一页',async()=>{historyPage=data.page+1;await refresh()});
+  back.disabled=data.page===0;next.disabled=data.page+1>=pages;
+  $('summary').replaceChildren(back,'　'+(data.page+1)+' / '+pages+'　',next);
+ }
  $('jobs').replaceChildren();
  for(const j of list){
   const tr=node('tr');
@@ -74,7 +81,8 @@ function render(){
   cell(j.user);cell(j.cards.length?j.cards.join(', '):'申请 '+(j.minimum<j.count?j.minimum+'–':'')+j.count+' 张');
   const phase={pending:'待确认',launching:'启动中',uncertain:'需人工核查'}[j.phase];
   const state=cell(j.state==='running'&&phase?phase:j.cancel_requested&&!j.ended?'取消中':j.state==='reserved'&&j.end<=now?'已结束':labels[j.state]);
-  state.append(node('div',(j.state==='waiting'?'前置 '+j.after.slice(0,8):reasons[j.reason])||(j.state==='failed'?'退出码 '+j.code:''),'dim'));
+  state.append(node('div',j.state==='failed'?'退出码 '+j.code:
+    (j.state==='waiting'?'前置 '+j.after.slice(0,8):reasons[j.reason])||'','dim'));
   if(!j.mode)cell(date(j.start)+' – '+date(j.end));
   else{
    const live=j.state==='running'&&j.started_at;
@@ -91,19 +99,15 @@ function render(){
   $('jobs').append(tr);
  }
  $('hint').textContent=list.length?'任务按运行状态和提交时间展示，实际启动顺序取决于归属、预约和空闲卡。':'暂无记录';
- let hours=Object.keys(owners).map(u=>[u,jobs.filter(j=>j.user===u&&j.mode&&j.start).reduce((n,j)=>n+Math.max(0,(j.ended||now)-Math.max(j.start,now-7*86400))*j.cards.length/3600,0)]);
+ const hours=Object.entries(data.hours);
  $('hours').replaceChildren();
  for(const [u,h] of hours){
   $('hours').append(row(node('p',u),node('b',h>0&&h<0.01?Math.round(h*3600)+' GPU 秒':h.toFixed(2)+' GPUh')),bar(h/Math.max(.001,...hours.map(x=>x[1]))*100));
  }
  const w=workers[user];
  $('policy').textContent='卡主优先。仅整组借出，单卡任务只用自有卡。超出门槛需逐项同意。禁止借出会阻止所有新借用，运行中的任务继续执行。';
- if(!editing){
-  baseline={lend:w.lend,borrow:!!w.borrow,idle_minutes:w.idle_minutes,long_minutes:w.long_minutes};
-  $('lend').value=w.lend==='auto'?'auto':w.lend?'on':'off';
-  $('borrow').checked=!!w.borrow;
-  for(const k of ['idle_minutes','long_minutes'])$(k).value=w[k];
- }
+ if(!editing&&!saving)showSettings(data.settings||w);
+ if(w.settings_error||data.settings?.settings_error)$('saved').textContent=' 共享配置损坏，借入和外借已暂停，请检查配置文件';
  $('approvalPanel').hidden=!data.requests.length;
  $('requests').replaceChildren();
  for(const j of data.requests){
@@ -118,20 +122,37 @@ async function change(op,id,msg,confirm_running=false){if(!confirm(msg))return;a
 async function refresh(){
  if(remote&&!sessionStorage.getItem('key'))return;
  if(loading)return;loading=true;
- try{data=await api('status');render();if($('logs').open)$('logText').textContent=await api('logs',{id:logID})}
+ const before=revision;
+ try{const result=await api('status',{page:historyPage});
+  if(before!==revision)return;
+  data=result;render();if($('logs').open)$('logText').textContent=await api('logs',{id:logID})}
  catch(e){$('sharingStatus').textContent='连接中断，共享状态未知';$('notice').textContent='连接异常 · '+e.message}finally{loading=false}
+}
+function showSettings(w){
+ baseline={lend:w.lend,borrow:!!w.borrow,idle_minutes:w.idle_minutes??data.workers[data.user].idle_minutes,
+   long_minutes:w.long_minutes??data.workers[data.user].long_minutes};
+ $('lend').value=w.lend==='auto'?'auto':w.lend?'on':'off';
+ $('borrow').checked=!!w.borrow;
+ for(const k of ['idle_minutes','long_minutes'])$(k).value=baseline[k];
 }
 $('sharing').oninput=()=>{editing=true;$('saved').textContent='未保存'};
 $('sharing').onsubmit=async e=>{
  e.preventDefault();
+ if(saving||!data)return;
  const v=$('lend').value;
+ const form={lend:v==='auto'?v:v==='on',borrow:$('borrow').checked,
+   idle_minutes:Number($('idle_minutes').value),long_minutes:Number($('long_minutes').value)};
+ const patch=Object.fromEntries(Object.entries(form).filter(([k,x])=>x!==baseline[k]));
+ if(!Object.keys(patch).length){editing=false;$('saved').textContent=' 没有更改';return}
+ const controls=Array.from($('sharing').elements);
+ saving=true;revision++;controls.forEach(el=>el.disabled=true);
  try{
-  const form={lend:v==='auto'?v:v==='on',borrow:$('borrow').checked,
-    idle_minutes:Number($('idle_minutes').value),long_minutes:Number($('long_minutes').value)};
-  const patch=Object.fromEntries(Object.entries(form).filter(([k,x])=>x!==baseline[k]));
-  if(Object.keys(patch).length)await api('sharing',{...patch,expected:baseline});
+  const saved=await api('sharing',{...patch,expected:baseline});
+  data.settings=saved;
+  showSettings(saved);
   $('saved').textContent=' 已保存，下次心跳生效';editing=false;
  }catch(err){alert(err.message)}
+ finally{saving=false;revision++;controls.forEach(el=>el.disabled=false)}
 };
 $('reserveBtn').onclick=()=>$('reserve').showModal();
 $('submitBtn').onclick=()=>{

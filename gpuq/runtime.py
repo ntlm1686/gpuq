@@ -1,6 +1,7 @@
 """Local-only coordinator RPC, private per-user job storage and supervision."""
 import fcntl
 import json
+import math
 import os
 from pathlib import Path
 import pwd
@@ -80,7 +81,7 @@ def rpc(op,**kwargs):
         s.connect(str(SOCK))
         if peer(s)!=pwd.getpwnam(CFG['coordinator']).pw_uid:raise ValueError('Untrusted coordinator')
         s.sendall(json.dumps(dict(op=op,**kwargs)).encode()+b'\n')
-        with s.makefile('rb') as f:r=json.loads(f.readline(LIMIT))
+        with s.makefile('rb') as f:r=json.loads(f.readline())
         if 'error' in r:raise ValueError(r['error'])
         return r['data']
 
@@ -90,7 +91,10 @@ class Handler(socketserver.StreamRequestHandler):
         self.connection.settimeout(2)
         try:
             u=pwd.getpwuid(peer(self.connection)).pw_name
-            req=json.loads(self.rfile.readline(262144))
+            if u not in self.server.queue.own:raise ValueError('Unknown account')
+            line=self.rfile.readline(LIMIT)
+            if not line.endswith(b'\n'):raise ValueError('Oversized or incomplete request')
+            req=json.loads(line)
             result=dict(data=self.server.queue.handle(u,req))
         except Exception as e:result={'error':str(e)}
         self.wfile.write(json.dumps(result).encode()+b'\n')
@@ -153,7 +157,15 @@ def sharing(lend=None,borrow=None,idle_minutes=None,long_minutes=None,expected=N
 def update_sharing(lend,borrow,idle_minutes,long_minutes,expected):
     p=HOME/'sharing'
     value=dict(lend='auto',borrow=False,idle_minutes=CFG['idle_minutes'],long_minutes=CFG['long_minutes'])
-    if p.exists():value.update(read(p))
+    if p.exists():
+        stored=read(p)
+        if (not isinstance(stored,dict) or set(stored)-set(value)
+                or (type(stored.get('lend','auto'))!=bool and stored.get('lend','auto')!='auto')
+                or type(stored.get('borrow',False))!=bool
+                or any(type(stored.get(k,0))!=int or not 0<=stored.get(k,0)<=10**9
+                       for k in ('long_minutes','idle_minutes'))):
+            raise ValueError('Invalid sharing file')
+        value.update(stored)
     changes=dict(lend=lend,borrow=borrow,idle_minutes=idle_minutes,long_minutes=long_minutes)
     if any(v is not None for v in changes.values()):
         for k,v in changes.items():
@@ -166,6 +178,12 @@ def update_sharing(lend,borrow,idle_minutes,long_minutes,expected):
             value[k]=v
         write(p,value)
     return value
+
+
+def worker_settings():
+    try:return sharing()
+    except (ValueError,OSError,RecursionError):
+        return dict(lend=False,borrow=False,settings_error=True)
 
 
 def launch(j):
@@ -189,7 +207,7 @@ def run_locked(key,attempt):
     spec=read(d/'spec')
     ids=j['cards']
     own=CFG['owners'][USER]
-    allowed=own if spec['mode']=='owned' or not sharing()['borrow'] else sum(CFG['owners'].values(),[])
+    allowed=own if spec['mode']=='owned' or not worker_settings()['borrow'] else sum(CFG['owners'].values(),[])
     valid=(all(j[k]==spec[k] for k in ('count','id','mode','minutes','minimum'))
            and j['user']==USER and len(set(ids))==len(ids) and spec['minimum']<=len(ids)<=spec['count']
            and set(ids)<=set(allowed)
@@ -255,44 +273,72 @@ def run_locked(key,attempt):
                         actual_seconds=round(time.monotonic()-begin,3)))
 
 
+def record(path):
+    try:
+        obj=read(path)
+        if not isinstance(obj,dict):return None
+        if path.name=='done':
+            if type(obj.get('code'))!=int or type(obj.get('stopped'))!=bool:return None
+            if set(obj)-{'code','stopped','started_at','finished_at','actual_seconds'}:return None
+            if any(type(v) not in (int,float) or not math.isfinite(v)
+                   for k,v in obj.items() if k not in ('code','stopped')):return None
+        if path.name=='started':
+            stamp=obj.get('started_at')
+            if type(stamp) not in (int,float) or not math.isfinite(stamp):return None
+        return obj
+    except (OSError,ValueError,RecursionError,OverflowError):
+        return None
+
+
 def maintain(j):
     key=j['id']
     d=local(key)
     ref=dict(id=key,attempt=j['attempt'])
     if j.get('cancel_requested') and d.is_dir():write(d/'manual_cancel',True)
-    if (d/'done').exists():
-        rpc('finish',**ref,**read(d/'done'))
+    done=record(d/'done')
+    if done is not None and j.get('confirmed'):
+        rpc('finish',**ref,**done)
         return
     if not d.is_dir():
         if j.get('confirmed'):rpc('uncertain',**ref)
         return
     if (d/'started').exists() and 'started_at' not in j:
-        rpc('started',**ref,started_at=read(d/'started')['started_at'])
+        started=record(d/'started')
+        if started and started.get('attempt')==j['attempt']:
+            rpc('started',**ref,started_at=started['started_at'])
     try:
         guard=lock(key+'/supervisor.lock')
     except BlockingIOError:
         return
+    except OSError:
+        rpc('uncertain' if j.get('confirmed') else 'launch_error',**ref)
+        return
     try:
-        if (d/'done').exists():return
-        if (d/'grant').exists() or (d/'started').exists():
+        if record(d/'done') is not None:return
+        if any((d/name).exists() for name in ('grant','started','done')):
             if j.get('phase')!='uncertain':rpc('uncertain',**ref)
         elif j.get('confirmed'):
-            if j.get('phase')=='launching' and (d/'pending').exists() and read(d/'pending')['attempt']==j['attempt']:
+            if j.get('phase')=='launching' and (record(d/'pending') or {}).get('attempt')==j['attempt']:
                 rpc('retry',**ref)
             else:rpc('uncertain',**ref)
         elif j.get('cancel_requested') or not (d/'spec').is_file():
             rpc('confirm',**ref,idle=False)
         else:
             guard.close()
-            launch(j)
+            try:launch(j)
+            except (OSError,subprocess.SubprocessError) as exc:
+                print('Local launch failed',key,exc,flush=True)
+                rpc('launch_error',**ref)
     finally:guard.close()
 
 
-def pending_specs():
+def pending_specs(keys):
     specs={}
     invalid=[]
-    for p in HOME.glob('*/spec'):
-        d=p.parent
+    for key in keys:
+        d=local(key)
+        p=d/'spec'
+        if not p.is_file():continue
         if any((d/f).exists() for f in ('grant','done','started')):continue
         try:
             spec=read(p)
@@ -310,8 +356,10 @@ def pending_specs():
 
 
 def tick():
-    specs,invalid=pending_specs()
-    jobs=rpc('poll',protocol=3,ready=list(specs),specs=specs,invalid=invalid,**sharing())
+    keys=rpc('pending')
+    specs,invalid=pending_specs(keys)
+    missing=list(set(keys).difference(specs,invalid))
+    jobs=rpc('poll',protocol=3,specs=specs,invalid=invalid,missing=missing,**worker_settings())
     for j in jobs:
         try:maintain(j)
         except Exception as e:
@@ -320,15 +368,15 @@ def tick():
 
 
 def reconcile(key):
-    j=next((x for x in rpc('status')['jobs'] if x['id']==key and x['user']==USER),None)
-    if not j or j.get('phase')!='uncertain' or j['state']!='running':
+    j=rpc('detail',id=key)
+    if j['user']!=USER or j.get('phase')!='uncertain' or j['state']!='running':
         raise ValueError('Only an unverified supervisor can be reconciled')
     if not sys.stdin.isatty() or input('Verify all job processes exited. Type the full ID to mark failed: ')!=key:
         raise ValueError('Manual verification required')
     d=local(key)
     guard=lock(key+'/supervisor.lock') if d.is_dir() else None
     try:
-        if (d/'done').exists():raise ValueError('Completion already recorded')
+        if record(d/'done') is not None:raise ValueError('Completion already recorded')
         cards=observe(CFG)
         if any(cards[i]['busy'] for i in j['cards']):raise ValueError('GPU still busy')
         return rpc('finish',id=key,attempt=j['attempt'],code=125)

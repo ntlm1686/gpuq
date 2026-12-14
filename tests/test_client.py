@@ -20,7 +20,7 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(client.check(self.status)['idle_owned'],[])
 
     def test_wait(self):
-        with patch.object(client,'rpc',return_value=self.status):
+        with patch.object(client,'rpc',side_effect=lambda op,id:next((j for j in self.status['jobs'] if j['id']==id),{})):
             self.assertEqual(client.wait('abc',0)[1],124)
             self.status['jobs'][0].update(state='failed',ended=110)
             self.assertEqual(client.wait('abc',0)[1],1)

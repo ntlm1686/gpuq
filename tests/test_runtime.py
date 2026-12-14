@@ -110,3 +110,37 @@ class RuntimeTests(unittest.TestCase):
             rt.tick()
             launch.assert_not_called()
         self.assertEqual(self.j['reason'],'Invalid launch spec')
+
+    def test_launch_failure_backoff(self):
+        behind=rt.submit(['/bin/true'],str(self.d),'next',2,5,'owned')
+        with patch.object(rt,'launch',side_effect=PermissionError('local launch unavailable')):
+            rt.tick()
+        self.assertEqual(self.j['state'],'queued')
+        with patch.object(rt,'launch') as launch:
+            rt.tick()
+            launch.assert_called_once_with(behind)
+
+    def test_corrupt_records_hold_until_verified(self):
+        rt.rpc('confirm',id=self.key,attempt=self.attempt,idle=True)
+        (self.d/'started').write_text('{')
+        (self.d/'done').write_text('null')
+        with patch.object(rt,'launch') as launch:
+            rt.tick()
+            self.assertEqual(self.j['phase'],'uncertain')
+            launch.assert_not_called()
+        with patch.object(rt.sys.stdin,'isatty',return_value=True),patch('builtins.input',return_value=self.key):
+            self.assertEqual(rt.reconcile(self.key)['state'],'failed')
+
+    def test_corrupt_settings_keep_heartbeat(self):
+        (rt.HOME/'sharing').write_text('{')
+        with patch.object(rt,'launch'):rt.tick()
+        w=self.q.workers['a']
+        self.assertTrue(w['settings_error'])
+        self.assertFalse(w['lend'] or w['borrow'])
+
+    def test_skip_unrelated_specs(self):
+        for _ in range(10):
+            d=rt.local(str(uuid4()))
+            d.mkdir()
+            (d/'spec').write_text('{')
+        self.assertEqual(rt.pending_specs(rt.rpc('pending')),({},[]))

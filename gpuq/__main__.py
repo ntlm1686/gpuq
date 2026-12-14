@@ -51,7 +51,10 @@ class UI(BaseHTTPRequestHandler):
                 result=rt.submit(['/bin/bash','-lc',cmd],**a)
             elif op=='logs':result=rt.logs(a['id'])
             elif op=='sharing':result=rt.sharing(**a)
-            elif op in ('status','cancel','reserve','recall','send','approve'):result=rt.rpc(op,**a)
+            elif op=='status':
+                result=rt.rpc('status',**a)
+                result['settings']=rt.worker_settings()
+            elif op in ('cancel','reserve','recall','approve'):result=rt.rpc(op,**a)
             else:raise ValueError('Unsupported operation')
             self.send(200,dict(data=result))
         except Exception as e:self.send(400,dict(error=str(e)))
@@ -139,7 +142,7 @@ def main():
             time.sleep(min(2,max(0,end-time.monotonic())))
     elif a.cmd=='reconcile':result=rt.reconcile(a.id)
     elif a.cmd=='cancel':
-        running=any(j['id']==a.id and j['state']=='running' for j in rt.rpc('status')['jobs'])
+        running=rt.rpc('detail',id=a.id)['state']=='running'
         if running and (not sys.stdin.isatty() or input('Stop running job? Type full job ID to confirm: ')!=a.id):
             raise ValueError('Running job requires manual confirmation')
         result=rt.rpc('cancel',id=a.id,confirm_running=running)
@@ -151,8 +154,14 @@ def main():
                       minutes=a.time,cards=list(map(int,a.gpus.split(','))))
     elif a.cmd=='status':result=rt.rpc('status')
     elif a.cmd in ('queue','history'):
-        status=rt.rpc('status')
-        result=[j for j in status['jobs'] if ('ended' in j or (j['state']=='reserved' and j['end']<=status['now']))==(a.cmd=='history')]
+        result=[]
+        page=0
+        while True:
+            status=rt.rpc('status',page=page)
+            batch=[j for j in status['jobs'] if ('ended' in j or (j['state']=='reserved' and j['end']<=status['now']))==(a.cmd=='history')]
+            result[:0]=batch
+            page+=1
+            if a.cmd=='queue' or page*100>=status['history_count']:break
     elif a.cmd=='logs':return print(rt.logs(a.id))
     else:result=rt.rpc(a.cmd,id=a.id)
     print(json.dumps(result,indent=2,ensure_ascii=False))

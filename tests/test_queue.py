@@ -530,3 +530,77 @@ class TestQueue(unittest.TestCase):
         self.q.handle('b',dict(op='reserve',start=self.t+120,minutes=15,cards=[1]),self.t)
         self.assertEqual(self.status()['workers']['b']['next_reservation'],self.t+120)
         self.assertEqual(j['reason'],'Reservation conflict')
+
+    def test_same_round_backfill(self):
+        first=self.add('a',1,m=180)
+        pair=self.add('a',2,m=180)
+        too_long=self.add('a',1,m=181)
+        last=self.add('a',1,m=180)
+        self.assertEqual(self.poll('a'),[first,last])
+        self.assertEqual((pair['state'],too_long['state']),('queued','queued'))
+
+    def test_owner_blocks_expansion_before_priority_sort(self):
+        elastic=self.add('a',4,'borrow',30,minimum=2)
+        owner=self.add('b',2,m=30)
+        later=self.add('a',1,m=480)
+        self.assertEqual(self.poll('a'),[elastic])
+        self.assertEqual(self.poll('b'),[owner])
+        self.assertEqual(later['state'],'queued')
+
+    def test_permission_change_during_claim(self):
+        fixed=self.add('a',4,'borrow')
+        elastic=self.add('b',4,'borrow',minimum=2)
+        self.poll('a')
+        self.poll('b',borrow=False)
+        self.assertFalse(self.confirm(fixed))
+        self.assertEqual(self.poll('b',borrow=False),[elastic])
+        self.assertEqual(elastic['cards'],[0,1])
+
+    def test_exit_reason_independent_of_return(self):
+        j=self.add('a',4,'borrow')
+        self.poll('a')
+        self.assertTrue(self.confirm(j))
+        self.q.handle('b',dict(op='recall',id=j['id']),self.t)
+        self.finish(j,42)
+        self.assertEqual(j['reason'],'Exit 42')
+        self.assertEqual(j['return_reason'],'Owner request')
+        self.assertNotIn('competitors',j)
+
+    def test_history_pages(self):
+        for i in range(205):
+            j=self.add('a')
+            j.update(state='done',start=self.t-3600,ended=self.t,cards=[2],competitors=['hidden']*20)
+            self.q.save(j)
+        pages=[self.q.handle('a',dict(op='status',page=p),self.t) for p in range(3)]
+        self.assertEqual([len(x['jobs']) for x in pages],[100,100,5])
+        self.assertEqual(len({j['id'] for x in pages for j in x['jobs']}),205)
+        self.assertEqual(pages[0]['hours']['a'],205)
+        self.assertNotIn('competitors',pages[0]['jobs'][0])
+        self.assertEqual(self.q.handle('a',dict(op='detail',id=pages[2]['jobs'][0]['id']),self.t)['state'],'done')
+
+    def test_owner_submits_during_worker_scan(self):
+        loan=self.add('a',4,'borrow')
+        self.poll('a')
+        self.assertEqual(self.q.handle('b',dict(op='pending'),self.t),[])
+        owner=self.add('b',2)
+        self.q.handle('b',dict(op='poll',protocol=3,lend=True,specs={},missing=[]),self.t)
+        self.assertNotIn(owner['id'],self.q.missing)
+        self.assertFalse(self.confirm(loan))
+        self.assertEqual(self.poll('b'),[owner])
+
+    def test_competing_elastic_loses_expansion_before_confirm(self):
+        loan=self.add('a',4,'borrow')
+        elastic=self.add('b',4,'borrow',minimum=2)
+        self.poll('a')
+        self.add('a',1)
+        self.assertFalse(self.confirm(loan))
+        self.assertEqual(self.poll('b'),[elastic])
+        self.assertEqual(elastic['cards'],[0,1])
+
+    def test_retry_failure_yields(self):
+        first=self.add('a',2)
+        second=self.add('a',2)
+        self.poll('a')
+        self.assertTrue(self.confirm(first))
+        self.q.handle('a',dict(op='retry',id=first['id'],attempt=first['attempt']),self.t)
+        self.assertEqual(self.poll('a'),[second])

@@ -80,3 +80,8 @@ node --check gpuq/app.js
 ```
 
 Unit tests simulate scheduling without GPU hardware. Node.js is only used for the optional JavaScript syntax check. The bundled Noto Sans SC font is distributed under the SIL Open Font License in [gpuq/FONT-LICENSE](gpuq/FONT-LICENSE).
+
+
+### Queue maintenance
+
+The dashboard pages through history in groups of 100. Use `gpuq history` for all entries and `gpuq job UUID` for a single record. Known local failures before launch yield their place for 120 seconds. If sharing settings cannot be read, lending and borrowing are suspended while running jobs remain supervised. Borrowing turns apply only when both sides are eligible, including the idle window in auto mode.

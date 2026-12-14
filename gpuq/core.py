@@ -182,13 +182,14 @@ class Queue:
         self.save(j)
 
     def eligible(self,j,now):
-        return j['state']=='queued' and j['id'] not in self.missing and self.online(j['user'],now)
+        return j['state']=='queued' and now>=j.get('retry_after',0) and j['id'] not in self.missing and self.online(j['user'],now)
 
     def release_pending(self,j,now):
         # Only unconfirmed grants can expire. No command can start without confirmation.
         if j.get('confirmed'):raise ValueError('Cannot expire a confirmed launch')
         if j.get('cancel_requested'):
-            j.update(state='cancelled',ended=now)
+            j.pop('competitors',None)
+            j.update(state='cancelled',ended=now,phase='finished')
         else:
             for k in ('start','end','return_requested','return_reason','competitors','attempt','expires','phase'):
                 j.pop(k,None)
@@ -204,6 +205,19 @@ class Queue:
         return any(r['state']=='reserved' and r['end']>now and r['start']<finish
                    and set(ids).intersection(r['cards']) for r in self.items.values())
 
+    def still_competing(self,owner_job,grant,now):
+        if owner_job['id'] not in grant.get('competitors',[]):return False
+        if not self.workers[owner_job['user']]['borrow']:return False
+        v=grant['user']
+        if not self.online(v,now) or not self.workers[v]['lend']:return False
+        if self.needs_approval(owner_job,v,now):return False
+        if self.reservation(self.own[v],now,now+60*owner_job['minutes']):return False
+        # Once confirmed, the running job itself resets both groups' idle clocks.
+        if grant.get('confirmed'):return True
+        if any(x['user']==v and self.eligible(x,now) and x['mode']!='spare'
+               and x['count']<=len(self.own[v]) for x in self.items.values()):return False
+        return self.policy(v,now)['can_lend']
+
     def reclaim(self,now):
         for j in self.active():
             if not j['borrowed'] or j.get('return_reason')=='Owner request':continue
@@ -214,7 +228,7 @@ class Queue:
             elif self.online(owner,now):
                 if not self.workers[owner]['lend']:reason='Owner disabled lending'
                 elif any(x['user']==owner and self.eligible(x,now) and x['mode']!='spare'
-                         and x['id'] not in j.get('competitors',[])
+                         and not self.still_competing(x,j,now)
                          and (x['minimum']<=len(self.own[owner]) or
                               (j.get('confirmed') and self.workers[owner]['borrow']))
                          for x in self.items.values()):
@@ -279,6 +293,14 @@ class Queue:
                    and all(now+60*j['minutes']<=lend_until[i] for i in group)
                    for v,group in self.own.items()):
                 self.competitors.add(j['id'])
+        # A blocked expansion must not demote the owner's own-card fallback.
+        while True:
+            protected={j['user'] for j in queue if self.eligible(j,now) and j['mode']!='spare'
+                       and j['minimum']<=len(self.own[j['user']]) and j['id'] not in self.competitors}
+            removed={key for key in self.competitors if self.items[key]['minimum']<=len(self.own[self.items[key]['user']])
+                     and not any(v!=self.items[key]['user'] and v not in protected for v in self.own)}
+            if not removed:break
+            self.competitors.difference_update(removed)
         previous=max((x for x in self.items.values() if x.get('borrowed') and 'ended' in x
                       and (x.get('started_at') is not None or x['state']=='done')),
                      key=lambda x:x['ended'],default={})
@@ -289,7 +311,7 @@ class Queue:
         for j in sorted(queue,key=priority):
             u=j['user']
             if not self.eligible(j,now):
-                j['reason']=('Worker offline' if not self.online(u,now) else
+                j['reason']=('Launch retry delayed' if now<j.get('retry_after',0) else 'Worker offline' if not self.online(u,now) else
                              'Invalid launch spec' if j['id'] in self.invalid else 'Launch spec missing')
                 continue
             finish=now+60*j['minutes']
@@ -341,6 +363,8 @@ class Queue:
                     # Allow short backfill only if a predicted finish bounds the wait.
                     ends=[a['end'] for a in self.active()
                           if set(a['cards'])&set(self.own[u])]
+                    ends.extend(now+60*self.items[key]['minutes'] for key,ids in offers.items()
+                                if set(ids).intersection(self.own[u]))
                     for i in own:until[i]=min(until[i], min(ends,default=now))
         return offers
 
@@ -360,15 +384,20 @@ class Queue:
             cur=self.db.execute('insert into messages(sender,recipient,sent,body,job) values(?,?,?,?,?)',
                                 (u,v,now,body,a.get('job')))
             return dict(id=cur.lastrowid,sent=now)
+        if op=='pending':
+            return [j['id'] for j in self.items.values() if j['user']==u and j['state'] in ('queued','waiting')]
         if op=='poll':
             if a.get('protocol')!=3:raise ValueError('Upgrade GPUQ worker for paired lending')
             self.expire(now)
-            ready=set(a['ready'])
+            ready=set(a.get('ready',a.get('specs',{})))
             invalid=set(a.get('invalid',[]))
+            # A job submitted after the worker took its snapshot still protects its owner.
+            inspected=ready | invalid | set(a.get('missing',[]))
             specs=a.get('specs',{})
             for job in self.items.values():
                 if job['user']==u and job['state'] in ('queued','waiting'):
                     key=job['id']
+                    if 'ready' not in a and key not in inspected:continue
                     if key in invalid or (key in specs and specs[key]!=[job[k] for k in ('count','minimum','minutes','mode')]):
                         self.invalid.add(key)
                         ready.discard(key)
@@ -377,14 +406,16 @@ class Queue:
                     else:self.missing.add(job['id'])
             lend=a.get('lend','auto')
             if type(lend)!=bool and lend!='auto':raise ValueError('Invalid lending mode')
-            self.workers[u]=dict(seen=now,lend=lend,borrow=a.get('borrow') is True,
+            self.workers[u]=dict(seen=now,settings_error=bool(a.get('settings_error')),lend=lend,borrow=a.get('borrow') is True,
                 **{k:integer(a.get(k,self.cfg[k]),0,10**9) for k in ('idle_minutes','long_minutes')})
             offers=self.plan(now)
             # Only claim IDs whose local launch specification is still present.
             for key,ids in offers.items():
                 j=self.items[key]
                 if j['user']!=u or key not in ready:continue
-                j['competitors']=sorted(self.competitors-{key}) if key in self.competitors else []
+                j['competitors']=([k for k in self.competitors if self.items[k]['user']!=u]
+                                  if key in self.competitors and any(self.owner[i]!=u for i in ids) else [])
+                j.pop('retry_after',None)
                 j.update(cards=ids,borrowed=[i for i in ids if self.owner[i]!=u],
                          start=now,end=now+60*j['minutes'],state='running',reason='Pending launch',
                          phase='pending',attempt=uuid.uuid4().hex,expires=now+self.cfg.get('grant_seconds',60))
@@ -392,12 +423,29 @@ class Queue:
             return [j for j in self.active() if j['user']==u]
         if op=='status':
             offers=self.plan(now)
+            live,history=[],[]
+            hours=dict.fromkeys(self.own,0)
+            for item in self.items.values():
+                ended='ended' in item or (item['state']=='reserved' and item['end']<=now)
+                (history if ended else live).append(item)
+                if 'mode' in item and item.get('start') is not None:
+                    hours[item['user']]+=max(0,item.get('ended',now)-max(item['start'],now-604800))*len(item['cards'])/3600
+            page=integer(a.get('page',0),0,10**9)
+            history.sort(key=lambda x:x.get('ended',x.get('end',0)),reverse=True)
+            recent=history[page*100:(page+1)*100]
+            def public(item):
+                return {k:v for k,v in item.items() if k!='competitors'}
+
             return dict(user=u,now=now,cards=list(self.cards.values()),owners=self.own,
                         workers={v:self.availability(v,now,offers) for v in self.own},
                         messages=self.messages(u),
                         requests=self.requests[u],
-                        jobs=list(self.items.values()),error='' if self.fresh(now) else self.error or 'Telemetry stale')
+                        history_count=len(history),page=page,hours=hours,
+                        jobs=[public(x) for x in live+recent[::-1]],error='' if self.fresh(now) else self.error or 'Telemetry stale')
         j=self.items[a['id']]
+        if op=='detail':
+            if j['state']=='queued':self.plan(now)
+            return {k:v for k,v in j.items() if k!='competitors'}
         if op=='approve':
             self.plan(now)
             if j not in self.requests[u]:raise ValueError('No pending request')
@@ -411,11 +459,17 @@ class Queue:
         if op in ('confirm','started','finish','uncertain','retry'):
             if j['state']!='running' or not j.get('attempt') or a.get('attempt')!=j['attempt']:
                 raise ValueError('Stale launch attempt')
-        if op=='retry':
-            # Supervisor lock held and no durable launch intent exists.
-            if j.get('phase')!='launching':raise ValueError('Unsafe retry')
-            j.pop('confirmed',None)
+        if op in ('launch_error','retry'):
+            if op=='retry':
+                # The supervisor exited before the durable launch intent was recorded.
+                if j.get('phase')!='launching':raise ValueError('Unsafe retry')
+                j.pop('confirmed',None)
+            if (j['state']!='running' or j.get('confirmed') or not j.get('attempt')
+                    or a.get('attempt')!=j['attempt']):raise ValueError('Unsafe launch failure')
             self.release_pending(j,now)
+            if j['state']=='queued':
+                j.update(retry_after=now+120,reason='Launch retry delayed')
+                self.save(j)
             return False
         if op=='uncertain':
             if not j.get('confirmed'):raise ValueError('Unconfirmed launch')
@@ -462,7 +516,8 @@ class Queue:
                 j['reason']='Cancelled' if state=='cancelled' else 'Stopped'
             elif j.get('cancel_requested'):
                 j['reason']='Exited before cancellation'
-            if j['reason'] in ('Running','Launching','Pending launch','Check supervisor'):j['reason']='' if code==0 else f'Exit {code}'
+            else:j['reason']='' if code==0 else f'Exit {code}'
+            j.pop('competitors',None)
             j.update(state=state,ended=now,code=code,phase='finished')
             for k in ('started_at','finished_at','actual_seconds'):
                 if k in a:j[k]=a[k]

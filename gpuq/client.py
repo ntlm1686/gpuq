@@ -42,9 +42,8 @@ def check(status):
 
 
 def job(key):
-    for j in rpc('status')['jobs']:
-        if j['id']==key and 'mode' in j:
-            return j
+    j=rpc('detail',id=key)
+    if 'mode' in j:return j
     raise ValueError('Unknown job ID. Use gpuq queue or gpuq history for full IDs.')
 
 
