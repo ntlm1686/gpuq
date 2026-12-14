@@ -1,0 +1,80 @@
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+from uuid import uuid4
+from gpuq import runtime as rt
+from gpuq.core import Queue
+
+
+class RuntimeTests(unittest.TestCase):
+    def setUp(self):
+        tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cfg={**rt.CFG,'owners':{'a':[2,3],'b':[0,1]}}
+        self.q=Queue(cfg,':memory:')
+        self.addCleanup(self.q.db.close)
+        self.q.cards={i:dict(busy=False,uuid=str(i)) for i in range(4)}
+        self.q.error=''
+        self.now=self.q.updated=1000
+        self.calls=[]
+        def rpc(op,**kw):
+            self.calls.append(op)
+            return self.q.handle('a',dict(op=op,**kw),self.now)
+        mocks=patch.multiple(rt,HOME=Path(tmp.name),USER='a',CFG=cfg,rpc=rpc,observe=lambda cfg:self.q.cards)
+        mocks.start()
+        self.addCleanup(mocks.stop)
+        self.key=str(uuid4())
+        self.d=rt.local(self.key)
+        self.d.mkdir()
+        spec=dict(id=self.key,count=2,minimum=2,minutes=1,mode='owned',name='test')
+        rt.write(self.d/'spec',dict(**spec,argv=['/bin/sh','-c','echo run >> result'],cwd=str(self.d)))
+        rpc('submit',**spec)
+        self.j=rpc('poll',protocol=3,ready=[self.key])[0]
+        self.attempt=self.j['attempt']
+        rt.write(self.d/'pending',self.j)
+
+    def test_once(self):
+        rt.supervise(self.key,self.attempt)
+        rt.supervise(self.key,self.attempt)
+        rt.tick()
+        self.assertEqual((self.d/'result').read_text(),'run\n')
+        self.assertEqual(self.j['state'],'done')
+        self.assertGreater(self.j['actual_seconds'],0)
+
+    def test_rpc_lost(self):
+        orig=rt.rpc
+        def lost(*args,**kwargs):
+            orig(*args,**kwargs)
+            raise OSError('response lost')
+        with patch.object(rt,'rpc',lost),self.assertRaises(OSError):
+            rt.supervise(self.key,self.attempt)
+        self.assertFalse((self.d/'done').exists())
+        self.assertFalse((self.d/'grant').exists())
+        rt.tick()
+        self.assertEqual(self.j['state'],'queued')
+        self.assertFalse((self.d/'result').exists())
+
+    def test_uncertain(self):
+        rt.rpc('confirm',id=self.key,attempt=self.attempt,idle=True)
+        rt.write(self.d/'grant',dict(attempt=self.attempt))
+        with patch.object(rt,'launch') as launch:
+            rt.tick()
+            rt.tick()
+            launch.assert_not_called()
+        self.assertEqual(self.j['phase'],'uncertain')
+        self.assertEqual(self.j['state'],'running')
+        self.assertFalse((self.d/'done').exists())
+
+    def test_live_lock(self):
+        guard=rt.lock(self.key+'/supervisor.lock')
+        self.addCleanup(guard.close)
+        with patch.object(rt,'launch') as launch:
+            rt.tick()
+            launch.assert_not_called()
+
+    def test_cancel_before_launch(self):
+        rt.rpc('cancel',id=self.key,confirm_running=True)
+        rt.tick()
+        self.assertEqual(self.j['state'],'cancelled')
+        self.assertFalse((self.d/'result').exists())

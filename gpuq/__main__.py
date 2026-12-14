@@ -79,8 +79,11 @@ def main():
     wait.add_argument('id')
     wait.add_argument('--timeout',type=int,default=300,help='Seconds to wait, default 300')
     for name in ('server','worker','host','login','url','status','queue','history'):sub.add_parser(name)
-    for name in ('logs','cancel','recall','approve','_run'):
+    for name in ('logs','cancel','recall','approve','reconcile'):
         sub.add_parser(name).add_argument('id')
+    s=sub.add_parser('_run')
+    s.add_argument('id')
+    s.add_argument('attempt')
     s=sub.add_parser('share')
     s.add_argument('--lend',choices=['auto','on','off'])
     s.add_argument('--borrow',choices=['on','off'])
@@ -122,7 +125,7 @@ def main():
         return https.serve(UI) if a.cmd=='host' else https.login()
     if a.cmd=='server':return rt.coordinate()
     if a.cmd=='worker':return worker()
-    if a.cmd=='_run':return rt.supervise(a.id)
+    if a.cmd=='_run':return rt.supervise(a.id,a.attempt)
     if a.cmd=='url':return print(f"http://127.0.0.1:{rt.CFG['ports'][rt.USER]}/#{rt.token()}")
     if a.cmd=='share':
         result=rt.sharing(**{k:(v=='on' if v in ('on','off') else v)
@@ -134,6 +137,7 @@ def main():
             result=rt.rpc('messages',after=a.after)
             if result or time.monotonic()>=end:break
             time.sleep(min(2,max(0,end-time.monotonic())))
+    elif a.cmd=='reconcile':result=rt.reconcile(a.id)
     elif a.cmd=='cancel':
         running=any(j['id']==a.id and j['state']=='running' for j in rt.rpc('status')['jobs'])
         if running and (not sys.stdin.isatty() or input('Stop running job? Type full job ID to confirm: ')!=a.id):

@@ -37,7 +37,7 @@ def check(status):
     return dict(user=me, now=status['now'], owned=owned, workers=status['workers'],
                 error=status['error'], cards=cards,
                 idle_owned=[c['id'] for c in cards if c['id'] in owned and c['state']=='idle'],
-                queue=[{k:j[k] for k in ('id','name','user','state','count','reason','minutes','started_at') if k in j} for j in live],
+                queue=[{k:j[k] for k in ('id','name','user','state','phase','count','reason','minutes','started_at') if k in j} for j in live],
                 **{k:v for k,v in inbox(status).items() if k in ('returns','reservations','requests')})
 
 

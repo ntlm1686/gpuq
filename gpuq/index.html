@@ -37,7 +37,7 @@ button.selected{background:#e6f5ef;color:#00654e;border-color:#b9d9cb}.tag{borde
 <div class="scroll"><table><thead><tr><th>任务</th><th>用户</th><th>GPU</th><th>状态</th><th>预计 / 实际</th><th>操作</th></tr></thead><tbody id="jobs"></tbody></table></div><p class="dim" id="hint"></p></section>
 <div class="two"><section><h2>过去 7 天 · 队列分配时长</h2><div id="hours"></div><small>按分配时间累计 GPU 小时，借用不产生债务。</small></section>
 <section><h2>我的共享设置</h2><form id="sharing">
-<label>外借策略<select id="lend"><option value="auto">两张卡连续空闲后外借</option><option value="on">有空卡即外借</option><option value="off">禁止借出（优先于所有借卡批准）</option></select></label>
+<label>外借策略<select id="lend"><option value="auto">两张卡连续空闲后外借</option><option value="on">整组空闲即外借</option><option value="off">禁止借出（优先于所有借卡批准）</option></select></label>
 <div class="two"><label>连续空闲（分钟）<input type="number" id="idle_minutes" required min="0"></label><label>超过此时长需同意（分钟）<input type="number" id="long_minutes" required min="0"></label></div>
 <label><input type="checkbox" id="borrow"> 允许我的任务借卡</label>
 <button class="primary">保存设置</button><small id="saved"></small></form><p class="dim" id="policy"></p></section></div>
@@ -50,8 +50,8 @@ button.selected{background:#e6f5ef;color:#00654e;border-color:#b9d9cb}.tag{borde
 <label>工作目录<input name="cwd" required value="~"></label>
 <label>Shell 命令<textarea name="command" rows="4" required placeholder="使用环境中 Python 的绝对路径"></textarea></label>
 <div class="two"><label>目标卡数<input name="count" type="number" min="1" max="4" value="1" required></label><label>预计运行时间（分钟）<input name="minutes" type="number" min="1" value="60" required></label></div>
-<label>最少卡数（留空则固定卡数）<input type="number" min="1" max="4" name="minimum" placeholder="弹性任务请读取 GPUQ_NGPUS"></label><label>调度策略<select name="mode"><option value="owned">保护 · 仅限自有卡</option><option value="borrow">可借卡 · 优先自有卡</option><option value="spare">空闲任务 · 最低优先级</option></select></label>
-<p class="dim">以自己的 Linux 账号运行。超出预估或卡主请求归还时，任务仍继续运行。请使用前台命令，不要覆盖 CUDA_VISIBLE_DEVICES。</p>
+<label>最少卡数（留空则固定卡数）<input type="number" min="1" max="4" name="minimum" placeholder="弹性任务请读取 GPUQ_NGPUS"></label><label>调度策略<select name="mode"><option value="owned">保护 · 仅限自有卡</option><option value="borrow">可借卡 · 整组借入，优先自有卡</option><option value="spare">空闲任务 · 最低优先级</option></select></label>
+<p class="dim">以自己的 Linux 账号运行。借卡必须一次借齐对方两张卡。超出预估或卡主请求归还时，任务仍继续运行。请使用前台命令，不要覆盖 CUDA_VISIBLE_DEVICES。</p>
 <p class="error"></p><button class="primary">确认提交</button></form></dialog>
 <dialog id="reserve"><form id="resForm"><div class="row"><h2>预约自有 GPU</h2><button type="button" data-close>关闭</button></div>
 <label>物理卡号<select name="ids" id="ids"></select></label>

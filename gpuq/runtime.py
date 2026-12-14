@@ -39,7 +39,10 @@ def private():
 
 def lock(name):
     f=(HOME/name).open('a')
-    fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    try:fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    except OSError:
+        f.close()
+        raise
     return f
 
 
@@ -157,36 +160,45 @@ def sharing(lend=None,borrow=None,idle_minutes=None,long_minutes=None):
 
 def launch(j):
     d=local(j['id'])
+    write(d/'pending',j)
+    with (d/'log').open('ab') as log:
+        subprocess.Popen([PYTHON,'-m','gpuq','_run',j['id'],j['attempt']],cwd=BASE,
+                         stdin=subprocess.DEVNULL,stdout=log,stderr=log,start_new_session=True)
+
+
+def supervise(key,attempt):
+    with lock(key+'/supervisor.lock'):
+        run_locked(key,attempt)
+
+
+def run_locked(key,attempt):
+    d=local(key)
+    if any((d/name).exists() for name in ('done','started','grant')):return
+    j=read(d/'pending')
+    if j['id']!=key or j['attempt']!=attempt:return
     spec=read(d/'spec')
-    if any(j[k]!=spec[k] for k in ('count','id','mode','minutes','minimum')) or j['user']!=USER:
-        raise ValueError('Mismatched local job')
     ids=j['cards']
     own=CFG['owners'][USER]
-    if len(set(ids))!=len(ids) or not spec['minimum']<=len(ids)<=spec['count']:raise ValueError('Invalid grant')
     allowed=own if spec['mode']=='owned' or not sharing()['borrow'] else sum(CFG['owners'].values(),[])
-    if not set(ids)<=set(allowed):raise ValueError('GPU outside local policy')
+    valid=(all(j[k]==spec[k] for k in ('count','id','mode','minutes','minimum'))
+           and j['user']==USER and len(set(ids))==len(ids) and spec['minimum']<=len(ids)<=spec['count']
+           and set(ids)<=set(allowed)
+           and all(u==USER or not set(group).intersection(ids) or set(group)<=set(ids)
+                   for u,group in CFG['owners'].items()))
     try:
         cards=observe(CFG)
-        idle=all(not cards[i]['busy'] for i in ids)
+        idle=valid and all(not cards[i]['busy'] for i in ids)
     except (OSError,ValueError,KeyError,subprocess.SubprocessError):
-        cards, idle={},False
-    if j.get('confirmed'):
-        if not idle:raise ValueError('Busy after worker recovery')
-    elif not rpc('confirm',id=j['id'],idle=idle):
+        idle=False
+    # A lost response leaves no launch intent. A later tick rechecks under the same lock.
+    if not rpc('confirm',id=key,attempt=attempt,idle=idle):return
+    grant=dict(attempt=attempt,devices=[cards[i]['uuid'] for i in ids],ids=ids,
+               supervisor=os.getpid(),confirmed_at=time.time())
+    # Past this durable boundary, never automatically replay or expire the grant.
+    write(d/'grant',grant)
+    if (d/'manual_cancel').exists():
+        write(d/'done',dict(code=125,stopped=True))
         return
-    devices=[cards[i]['uuid'] for i in ids]
-    write(d/'grant',dict(devices=devices,ids=ids))
-    with (d/'log').open('ab') as log:
-        subprocess.Popen([PYTHON,'-m','gpuq','_run',j['id']],cwd=BASE,stdin=subprocess.DEVNULL,
-                         stdout=log,stderr=log,start_new_session=True)
-
-
-def supervise(key):
-    d=local(key)
-    spec,grant=read(d/'spec'),read(d/'grant')
-    mutex=lock(key+'/supervisor.lock')
-    if (d/'done').exists() or (d/'started').exists():return
-
     env=dict(os.environ,CUDA_VISIBLE_DEVICES=','.join(grant['devices']),
              GPUQ_GPU_IDS=','.join(map(str,grant['ids'])),GPUQ_NGPUS=str(len(grant['ids'])),
              GPUQ_JOB_ID=key,PYTHONUNBUFFERED='1')
@@ -201,7 +213,7 @@ def supervise(key):
         print('Launch failed:',e,flush=True)
         write(d/'done',dict(code=127,stopped=False))
         return
-    write(d/'started',dict(pid=os.getpid(),started_at=started))
+    write(d/'started',dict(pid=os.getpid(),child=p.pid,started_at=started,attempt=attempt))
     stopped=False
     while p.poll() is None:
         if (d/'manual_cancel').exists():
@@ -224,24 +236,65 @@ def supervise(key):
                         actual_seconds=round(time.monotonic()-begin,3)))
 
 
+def maintain(j):
+    key=j['id']
+    d=local(key)
+    ref=dict(id=key,attempt=j['attempt'])
+    if j.get('cancel_requested') and d.is_dir():write(d/'manual_cancel',True)
+    if (d/'done').exists():
+        rpc('finish',**ref,**read(d/'done'))
+        return
+    if not d.is_dir():
+        if j.get('confirmed'):rpc('uncertain',**ref)
+        return
+    if (d/'started').exists() and 'started_at' not in j:
+        rpc('started',**ref,started_at=read(d/'started')['started_at'])
+    try:
+        guard=lock(key+'/supervisor.lock')
+    except BlockingIOError:
+        return
+    try:
+        if (d/'done').exists():return
+        if (d/'grant').exists() or (d/'started').exists():
+            if j.get('phase')!='uncertain':rpc('uncertain',**ref)
+        elif j.get('confirmed'):
+            if j.get('phase')=='launching' and (d/'pending').exists() and read(d/'pending')['attempt']==j['attempt']:
+                rpc('retry',**ref)
+            else:rpc('uncertain',**ref)
+        elif j.get('cancel_requested') or not (d/'spec').is_file():
+            rpc('confirm',**ref,idle=False)
+        else:
+            guard.close()
+            launch(j)
+    finally:guard.close()
+
+
 def tick():
     ready=[p.parent.name for p in HOME.glob('*/spec') if not (p.parent/'grant').exists()
-           and not (p.parent/'done').exists()]
-    jobs=rpc('poll',protocol=2,ready=ready,**sharing())
+           and not (p.parent/'done').exists() and not (p.parent/'started').exists()]
+    jobs=rpc('poll',protocol=3,ready=ready,**sharing())
     for j in jobs:
-        d=local(j['id'])
-        if not (d/'spec').is_file():continue
-        if j.get('cancel_requested'):
-            write(d/'manual_cancel',True)
-            if not (d/'grant').exists():write(d/'done',dict(code=125,stopped=True))
-        if (d/'started').exists() and 'started_at' not in j:
-            rpc('started',id=j['id'],started_at=read(d/'started')['started_at'])
-        if not (d/'grant').exists() and not (d/'done').exists():
-            try:launch(j)
-            except Exception as e:
-                with (d/'log').open('a') as f:print('GPUQ:',e,file=f)
-                write(d/'done',dict(code=125,stopped=False))
-        if (d/'done').exists():rpc('finish',id=j['id'],**read(d/'done'))
+        try:maintain(j)
+        except Exception as e:
+            # Transport failures are retriable, never record a synthetic job exit.
+            print('GPUQ maintenance',j['id'],e,flush=True)
+
+
+def reconcile(key):
+    j=next((x for x in rpc('status')['jobs'] if x['id']==key and x['user']==USER),None)
+    if not j or j.get('phase')!='uncertain' or j['state']!='running':
+        raise ValueError('Only an unverified supervisor can be reconciled')
+    if not sys.stdin.isatty() or input('Verify all job processes exited. Type the full ID to mark failed: ')!=key:
+        raise ValueError('Manual verification required')
+    d=local(key)
+    guard=lock(key+'/supervisor.lock') if d.is_dir() else None
+    try:
+        if (d/'done').exists():raise ValueError('Completion already recorded')
+        cards=observe(CFG)
+        if any(cards[i]['busy'] for i in j['cards']):raise ValueError('GPU still busy')
+        return rpc('finish',id=key,attempt=j['attempt'],code=125)
+    finally:
+        if guard:guard.close()
 
 
 def logs(key):

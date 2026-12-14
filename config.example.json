@@ -4,6 +4,7 @@
   "socket": "/tmp/gpuq-alice.sock",
   "state_dir": "/var/tmp",
   "https_host": "",
+  "grant_seconds": 60,
   "idle_minutes": 30,
   "terminate_seconds": 30,
   "long_minutes": 360,
