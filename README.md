@@ -85,3 +85,5 @@ Unit tests simulate scheduling without GPU hardware. Node.js is only used for th
 ### Queue maintenance
 
 The dashboard pages through history in groups of 100. Use `gpuq history` for all entries and `gpuq job UUID` for a single record. Known local failures before launch yield their place for 120 seconds. If sharing settings cannot be read, lending and borrowing are suspended while running jobs remain supervised. Borrowing turns apply only when both sides are eligible, including the idle window in auto mode.
+
+Failed database writes roll back the affected in-memory job and pause grants until the next successful write probe. Existing settings must include both lend and borrow. A storage warning appears below 1 GiB or 100 free inodes on the queue filesystem. Personal quotas may differ. If completion cannot be recorded locally or reported directly, verify the job manually before releasing its allocation.

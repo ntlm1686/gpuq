@@ -144,3 +144,42 @@ class RuntimeTests(unittest.TestCase):
             d.mkdir()
             (d/'spec').write_text('{')
         self.assertEqual(rt.pending_specs(rt.rpc('pending')),({},[]))
+
+    def test_partial_sharing_file_fails_closed(self):
+        for value in ({},{'borrow':True},{'lend':True}):
+            rt.write(rt.HOME/'sharing',value)
+            settings=rt.worker_settings()
+            self.assertTrue(settings['settings_error'])
+            self.assertFalse(settings['lend'] or settings['borrow'])
+        rt.write(rt.HOME/'sharing',dict(lend=False,borrow=True))
+        self.assertFalse(rt.worker_settings()['lend'])
+        self.assertTrue(rt.worker_settings()['borrow'])
+
+    def test_full_disk_after_spawn_still_waits_and_reports_exit(self):
+        import errno
+        original=rt.write
+        def fault(path,value):
+            if path.name in ('started','done'):raise OSError(errno.ENOSPC,'simulated')
+            original(path,value)
+        with patch.object(rt,'write',side_effect=fault):
+            rt.supervise(self.key,self.attempt)
+        self.assertEqual(self.j['state'],'done')
+        self.assertEqual((self.d/'result').read_text(),'run\n')
+        self.assertEqual(self.j['code'],0)
+
+    def test_completion_before_cancel_marker(self):
+        rt.rpc('confirm',id=self.key,attempt=self.attempt,idle=True)
+        rt.rpc('cancel',id=self.key,confirm_running=True)
+        rt.write(self.d/'done',dict(code=0,stopped=False))
+        with patch.object(rt,'write',side_effect=OSError('simulated')) as write:
+            rt.maintain(self.j)
+            write.assert_not_called()
+        self.assertEqual(self.j['state'],'done')
+
+    def test_existing_cancel_marker_not_rewritten(self):
+        rt.rpc('confirm',id=self.key,attempt=self.attempt,idle=True)
+        rt.rpc('cancel',id=self.key,confirm_running=True)
+        rt.write(self.d/'manual_cancel',True)
+        with rt.lock(self.key+'/supervisor.lock'),patch.object(rt,'write') as write:
+            rt.maintain(self.j)
+            write.assert_not_called()

@@ -604,3 +604,68 @@ class TestQueue(unittest.TestCase):
         self.assertTrue(self.confirm(first))
         self.q.handle('a',dict(op='retry',id=first['id'],attempt=first['attempt']),self.t)
         self.assertEqual(self.poll('a'),[second])
+
+    def test_failed_cancel_never_reaches_worker(self):
+        import sqlite3
+        j=self.add('a',2)
+        self.poll('a')
+        self.assertTrue(self.confirm(j))
+        self.q.db.execute('pragma query_only=on')
+        with self.assertRaises(sqlite3.Error):
+            self.q.handle('a',dict(op='cancel',id=j['id'],confirm_running=True),self.t)
+        self.assertNotIn('cancel_requested',self.poll('a')[0])
+        self.assertIn('database write failed',self.status()['error'])
+        self.q.probe_storage(self.t)
+        self.assertTrue(self.q.storage_error)
+        self.q.db.execute('pragma query_only=off')
+        self.q.probe_storage(self.t)
+        self.assertFalse(self.q.storage_error)
+        self.assertNotIn('cancel_requested',self.poll('a')[0])
+        self.finish(j)
+
+    def test_failed_claim_does_not_reserve_or_launch(self):
+        import sqlite3
+        j=self.add('a',2)
+        self.q.db.execute('pragma query_only=on')
+        with self.assertRaises(sqlite3.Error):self.poll('a')
+        self.assertEqual(j['state'],'queued')
+        self.assertFalse(self.q.active())
+        self.assertFalse(self.poll('a'))
+
+    def test_unapproved_new_elastic_during_confirm(self):
+        loan=self.add('a',4,'borrow')
+        owner=self.add('b',4,'borrow',minimum=2)
+        self.poll('a')
+        fallback=self.add('a',4,'borrow',480,minimum=2)
+        self.assertFalse(self.confirm(loan))
+        self.assertEqual(self.poll('b'),[owner])
+        self.assertEqual(self.poll('a'),[fallback])
+        self.assertFalse(owner['borrowed'] or fallback['borrowed'])
+
+    def test_disconnect_preserves_block_notice(self):
+        j=self.add('a',4,'borrow')
+        self.poll('a')
+        self.assertTrue(self.confirm(j))
+        self.poll('b',lend=False)
+        requested=j['return_requested']
+        self.t=self.q.updated=self.t+16
+        self.poll('a')
+        self.assertEqual(j.get('return_requested'),requested)
+        self.poll('b',lend=False)
+        self.assertEqual(j.get('return_requested'),requested)
+        self.poll('b',lend=True)
+        self.assertNotIn('return_requested',j)
+
+    def test_no_launch_preserves_observed_idle_only(self):
+        self.t=self.q.updated=self.t+1801
+        self.poll('b',lend='auto')
+        j=self.add('a',4,'borrow')
+        self.poll('a')
+        self.assertTrue(self.confirm(j))
+        self.q.cards[2]['busy']=True
+        self.q.sample(self.t)
+        self.q.cards[2]['busy']=False
+        self.q.handle('a',dict(op='retry',id=j['id'],attempt=j['attempt']),self.t)
+        s=self.status()
+        self.assertTrue(s['workers']['b']['can_lend'])
+        self.assertEqual(s['workers']['a']['idle_seconds'],0)

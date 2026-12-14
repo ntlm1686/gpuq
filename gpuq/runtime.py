@@ -50,10 +50,14 @@ def lock(name):
 def write(p,v):
     tmp=p.with_name('.'+secrets.token_hex(8))
     with tmp.open('x') as f:
-        json.dump(v,f)
-        f.flush()
-        os.fsync(f.fileno())
-    tmp.replace(p)
+        try:
+            json.dump(v,f)
+            f.flush()
+            os.fsync(f.fileno())
+            tmp.replace(p)
+        except OSError:
+            tmp.unlink(missing_ok=True)
+            raise
 
 
 def read(p):
@@ -122,10 +126,13 @@ def coordinate():
                     if not set(q.owner)<=set(cards):raise ValueError('Missing configured GPU')
                     q.cards={i:cards[i] for i in sorted(q.owner)}
                     now=time.time()
-                    if not q.fresh(now):q.idle.clear()
+                    if not q.fresh(now):
+                        q.idle.clear()
+                        q.prelaunch_idle.clear()
                     q.updated=now
                     q.error=''
                 except Exception as e:q.error=str(e)
+                q.probe_storage(time.time())
                 q.sample(time.time())
                 next_check=time.monotonic()+CFG['poll_seconds']
             srv.handle_request()
@@ -159,7 +166,7 @@ def update_sharing(lend,borrow,idle_minutes,long_minutes,expected):
     value=dict(lend='auto',borrow=False,idle_minutes=CFG['idle_minutes'],long_minutes=CFG['long_minutes'])
     if p.exists():
         stored=read(p)
-        if (not isinstance(stored,dict) or set(stored)-set(value)
+        if (not isinstance(stored,dict) or not {'lend','borrow'}<=stored.keys() or set(stored)-set(value)
                 or (type(stored.get('lend','auto'))!=bool and stored.get('lend','auto')!='auto')
                 or type(stored.get('borrow',False))!=bool
                 or any(type(stored.get(k,0))!=int or not 0<=stored.get(k,0)<=10**9
@@ -199,6 +206,20 @@ def supervise(key,attempt):
         run_locked(key,attempt)
 
 
+def report(*args):
+    try:print(*args,flush=True)
+    except OSError:pass
+
+
+def save_completion(d,attempt,**result):
+    try:write(d/'done',result)
+    except OSError as exc:
+        report('Completion record unavailable',exc)
+        # An acknowledged RPC can complete the job even when local storage is full.
+        # Otherwise the missing supervisor will surface for review, never replay.
+        rpc('finish',id=d.name,attempt=attempt,**result)
+
+
 def run_locked(key,attempt):
     d=local(key)
     if any((d/name).exists() for name in ('done','started','grant')):return
@@ -230,31 +251,42 @@ def run_locked(key,attempt):
     # Past this durable boundary, never automatically replay or expire the grant.
     write(d/'grant',grant)
     if (d/'manual_cancel').exists():
-        write(d/'done',dict(code=125,stopped=True))
+        save_completion(d,attempt,code=125,stopped=True)
         return
     env=dict(os.environ,CUDA_VISIBLE_DEVICES=','.join(grant['devices']),
              GPUQ_GPU_IDS=','.join(map(str,grant['ids'])),GPUQ_NGPUS=str(len(grant['ids'])),
              GPUQ_JOB_ID=key,PYTHONUNBUFFERED='1')
     env.pop('PYTHONPATH',None)
     env.pop('GPUQ_TOKEN',None)
-    print('GPUQ physical GPUs',grant['ids'],flush=True)
+    report('GPUQ physical GPUs',grant['ids'])
     try:
         started=time.time()
         begin=time.monotonic()
         p=subprocess.Popen(spec['argv'],cwd=spec['cwd'],env=env,start_new_session=True)
     except Exception as e:
-        print('Launch failed:',e,flush=True)
-        write(d/'done',dict(code=127,stopped=False))
+        report('Launch failed:',e)
+        save_completion(d,attempt,code=127,stopped=False)
         return
-    write(d/'started',dict(pid=os.getpid(),child=p.pid,started_at=started,attempt=attempt))
+    metadata=dict(pid=os.getpid(),child=p.pid,started_at=started,attempt=attempt)
+    retry_at=None
+    try:write(d/'started',metadata)
+    except OSError as exc:
+        report('Start record unavailable, still supervising',exc)
+        retry_at=time.monotonic()+5
     stopped=False
     while p.poll() is None:
+        if retry_at is not None and time.monotonic()>=retry_at:
+            try:
+                write(d/'started',metadata)
+                retry_at=None
+            except OSError:
+                retry_at=time.monotonic()+5
         if (d/'manual_cancel').exists():
             if p.poll() is not None:break
             try:os.killpg(p.pid,signal.SIGTERM)
             except ProcessLookupError:break
             stopped=True
-            print('GPUQ sent SIGTERM to job group',flush=True)
+            report('GPUQ sent SIGTERM to job group')
             until=time.monotonic()+CFG['terminate_seconds']
             while time.monotonic()<until:
                 p.poll()
@@ -269,8 +301,8 @@ def run_locked(key,attempt):
             break
         try:p.wait(timeout=0.5)
         except subprocess.TimeoutExpired:pass
-    write(d/'done',dict(code=p.wait(),stopped=stopped,started_at=started,finished_at=time.time(),
-                        actual_seconds=round(time.monotonic()-begin,3)))
+    save_completion(d,attempt,code=p.wait(),stopped=stopped,started_at=started,finished_at=time.time(),
+                    actual_seconds=round(time.monotonic()-begin,3))
 
 
 def record(path):
@@ -294,7 +326,6 @@ def maintain(j):
     key=j['id']
     d=local(key)
     ref=dict(id=key,attempt=j['attempt'])
-    if j.get('cancel_requested') and d.is_dir():write(d/'manual_cancel',True)
     done=record(d/'done')
     if done is not None and j.get('confirmed'):
         rpc('finish',**ref,**done)
@@ -302,6 +333,9 @@ def maintain(j):
     if not d.is_dir():
         if j.get('confirmed'):rpc('uncertain',**ref)
         return
+    if j.get('cancel_requested') and not (d/'manual_cancel').exists():
+        try:write(d/'manual_cancel',True)
+        except OSError as exc:report('Cannot deliver cancellation yet',key,exc)
     if (d/'started').exists() and 'started_at' not in j:
         started=record(d/'started')
         if started and started.get('attempt')==j['attempt']:
@@ -359,7 +393,11 @@ def tick():
     keys=rpc('pending')
     specs,invalid=pending_specs(keys)
     missing=list(set(keys).difference(specs,invalid))
-    jobs=rpc('poll',protocol=3,specs=specs,invalid=invalid,missing=missing,**worker_settings())
+    try:
+        disk=os.statvfs(HOME)
+        low_space=disk.f_bavail*disk.f_frsize<1024**3 or (disk.f_files>0 and disk.f_favail<100)
+    except OSError:low_space=True
+    jobs=rpc('poll',protocol=3,specs=specs,invalid=invalid,missing=missing,low_space=low_space,**worker_settings())
     for j in jobs:
         try:maintain(j)
         except Exception as e:

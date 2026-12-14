@@ -13,7 +13,7 @@ function bar(percent){let b=node('div','','bar'),i=node('i');i.style.width=Math.
 const date=t=>new Date(t*1000).toLocaleString('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'});
 let editing=false,baseline={},saving=false,revision=0,historyPage=0;
 const span=s=>s<60?s.toFixed(1)+' 秒':(s>=3600?Math.floor(s/3600)+' 小时 ':'')+Math.floor(s%3600/60)+' 分 '+Math.floor(s%60)+' 秒';
-let tab=0,data,logID,loading=false;
+let tab=0,data,logID,loading=false,disconnected='';
 const tabs=['运行与排队','预约','历史'];
 const labels={waiting:'等待前置',skipped:'已跳过',queued:'排队',running:'运行中',reserved:'预约',done:'完成',failed:'失败',cancelled:'已取消',stopped:'已中断'};
 const reasons={'Launch retry delayed':'本地启动失败，两分钟后重试','Invalid launch spec':'启动文件无效，已跳过','Reservation conflict':'预计运行时间与预约冲突','Waiting for telemetry':'等待监控恢复','Exited before cancellation':'取消生效前已退出','Check supervisor':'监督进程异常，请人工核查','Borrowing disabled':'借入已关闭','Launch spec missing':'缺少启动文件，已跳过调度','Pending launch':'等待启动确认','Launching':'正在启动','Awaiting owner approval':'等待长任务借卡同意','Predecessor did not succeed':'前置任务未成功','Rechecking GPUs':'重新检查设备','Waiting for lending or capacity':'等待借用授权或空闲卡','Worker offline':'用户端离线','Waiting for own GPUs':'等待自有卡','Ready':'可启动','Owner request':'卡主请求归还','Owner demand':'卡主有任务','Owner reservation':'卡主预约','Owner disabled lending':'已关闭外借','Time limit':'达到时限','Cancelled':'取消任务'};
@@ -34,10 +34,20 @@ function sharingStatus({workers,owners,cards,jobs,now,error},u){
     'GPU '+j.borrowed.filter(i=>ids.includes(i)).join(', ')+' 借给 '+j.user+(j.return_requested?'（已请求归还）':''));
  return {status,detail,loans,open:!error&&w.can_lend&&w.lendable?.length>0};
 }
+function offline(message){
+ disconnected=message;
+ $('notice').textContent='连接异常，已暂停显示旧状态 · '+message;
+ $('sharingStatus').textContent='共享状态未知';
+ $('approvalPanel').hidden=true;
+ for(const k of ['cards','requests','jobs','hours','summary','hint','stamp'])$(k).replaceChildren();
+}
 function render(){
+ if(disconnected)return offline(disconnected);
  const {owners,workers,now,jobs,user,cards,error}=data;
  $('me').textContent=user+'  ·  GPU '+owners[user].join(' / ');
- $('notice').textContent=error?'监控异常，暂停调度 · '+error:'';
+ const warnings=Object.entries(workers).filter(([,w])=>w.online&&w.low_space).map(([u])=>u+' 的队列存储空间或可用文件数不足');
+ if(error)warnings.unshift('暂停调度 · '+error);
+ $('notice').textContent=warnings.join(' · ');
  $('stamp').textContent='更新于 '+new Date(now*1000).toLocaleTimeString()+'　·　物理 GPU 编号';
  $('cards').replaceChildren();
  for(const c of cards){
@@ -118,15 +128,21 @@ function render(){
   let ids=owners[user];for(let arr of [ids,...ids.map(i=>[i])])$('ids').add(new Option(arr.join(', '),arr.join(',')));
  }
 }
-async function change(op,id,msg,confirm_running=false){if(!confirm(msg))return;await api(op,{id,confirm_running});await refresh()}
+async function change(op,id,msg,confirm_running=false){if(disconnected||!confirm(msg))return;await api(op,{id,confirm_running});await refresh()}
 async function refresh(){
  if(remote&&!sessionStorage.getItem('key'))return;
  if(loading)return;loading=true;
  const before=revision;
  try{const result=await api('status',{page:historyPage});
   if(before!==revision)return;
-  data=result;render();if($('logs').open)$('logText').textContent=await api('logs',{id:logID})}
- catch(e){$('sharingStatus').textContent='连接中断，共享状态未知';$('notice').textContent='连接异常 · '+e.message}finally{loading=false}
+  disconnected='';
+  data=result;render();
+  if($('logs').open){
+   try{$('logText').textContent=await api('logs',{id:logID})}
+   catch(e){$('logText').textContent='日志读取失败 · '+e.message}
+  }
+ }catch(e){offline(e.message||'无法连接')}
+ finally{loading=false}
 }
 function showSettings(w){
  baseline={lend:w.lend,borrow:!!w.borrow,idle_minutes:w.idle_minutes??data.workers[data.user].idle_minutes,
