@@ -432,3 +432,101 @@ class TestQueue(unittest.TestCase):
         self.q.handle('a',dict(op='retry',attempt=j['attempt'],id=j['id']),self.t)
         self.assertFalse(self.poll('a'))
         self.assertEqual(self.poll('b'),[owner])
+
+    def test_elastic_and_fixed_take_turns(self):
+        for _ in range(3):
+            self.add('a',4,'borrow',minimum=2)
+            self.add('b',4,'borrow')
+        for u in 'ababab':
+            other='a' if u=='b' else 'b'
+            self.assertFalse(self.poll(other))
+            j=self.poll(u)[0]
+            self.assertEqual(len(j['cards']),4)
+            self.assertTrue(self.confirm(j))
+            self.status()
+            self.assertNotIn('return_requested',j)
+            self.t+=1
+            self.finish(j)
+
+    def test_approval_survives_short_backfill(self):
+        long=self.add('a',4,'borrow',480)
+        short=self.add('a',4,'borrow',20)
+        self.assertEqual(self.status()['requests'],[long])
+        self.assertEqual(self.poll('a'),[short])
+        self.assertTrue(self.confirm(short))
+        self.assertEqual(self.status()['requests'],[long])
+        self.q.handle('b',dict(op='approve',id=long['id']),self.t)
+        self.assertEqual(self.poll('a'),[short])
+        self.finish(short)
+        self.poll('b',lend=False)
+        self.assertFalse(self.poll('a'))
+        self.poll('b')
+        self.assertEqual(self.poll('a'),[long])
+
+    def test_cancelled_pending_not_a_turn(self):
+        a=self.add('a',4,'borrow')
+        self.poll('a')
+        self.assertTrue(self.confirm(a))
+        self.finish(a)
+        self.t+=1
+        b=self.add('b',4,'borrow')
+        self.poll('b')
+        self.q.handle('b',dict(op='cancel',id=b['id'],confirm_running=True),self.t)
+        self.assertFalse(self.confirm(b))
+        self.add('a',4,'borrow')
+        first=self.add('b',4,'borrow')
+        self.assertEqual(self.poll('b'),[first])
+
+    def test_detected_busy_resets_only_affected_owner(self):
+        self.t=self.q.updated=self.t+1800
+        self.poll('b',lend='auto')
+        j=self.add('a',4,'borrow')
+        self.poll('a')
+        self.assertFalse(self.q.handle('a',dict(op='confirm',attempt=j['attempt'],id=j['id'],
+                                                idle=False,busy_ids=[0]),self.t))
+        self.q.cards[0]['busy']=False
+        self.assertFalse(self.poll('a'))
+        self.assertEqual(self.status()['workers']['b']['idle_seconds'],0)
+        self.assertEqual(self.status()['workers']['a']['idle_seconds'],1800)
+
+    def test_recalculate_auto_but_preserve_manual_recall(self):
+        j=self.add('a',4,'borrow')
+        self.poll('a')
+        self.assertTrue(self.confirm(j))
+        owner=self.add('b',1)
+        self.status()
+        self.assertIn('return_requested',j)
+        self.q.handle('b',dict(op='cancel',id=owner['id']),self.t)
+        self.status()
+        self.assertNotIn('return_requested',j)
+        self.q.handle('b',dict(op='recall',id=j['id']),self.t)
+        self.status()
+        self.assertEqual(j['return_reason'],'Owner request')
+
+    def test_cancel_reason_independent_of_recall(self):
+        j=self.add('a',4,'borrow')
+        self.poll('a')
+        self.assertTrue(self.confirm(j))
+        self.q.handle('a',dict(op='cancel',confirm_running=True,id=j['id']),self.t)
+        self.q.handle('b',dict(op='recall',id=j['id']),self.t)
+        self.q.handle('a',dict(op='finish',id=j['id'],attempt=j['attempt'],stopped=True,code=-15),self.t)
+        self.assertEqual((j['state'],j['reason']),('cancelled','Cancelled'))
+
+    def test_natural_exit_before_cancel(self):
+        j=self.add('a')
+        self.poll('a')
+        self.assertTrue(self.confirm(j))
+        self.q.handle('a',dict(op='cancel',confirm_running=True,id=j['id']),self.t)
+        self.finish(j)
+        self.assertEqual((j['state'],j['reason']),('done','Exited before cancellation'))
+
+    def test_stale_and_reservation_reasons(self):
+        j=self.add('a',4,'borrow')
+        self.assertEqual(self.status()['workers']['b']['availability'],'allocated')
+        self.q.error='offline'
+        self.status()
+        self.assertEqual(j['reason'],'Waiting for telemetry')
+        self.q.error=''
+        self.q.handle('b',dict(op='reserve',start=self.t+120,minutes=15,cards=[1]),self.t)
+        self.assertEqual(self.status()['workers']['b']['next_reservation'],self.t+120)
+        self.assertEqual(j['reason'],'Reservation conflict')

@@ -17,7 +17,7 @@ def inbox(status):
             loans.append(j)
             if 'return_requested' in j:
                 returns.append(dict(id=j['id'], borrower=j['user'], cards=j['borrowed'],
-                                    reason=j['reason'], requested=j['return_requested']))
+                                    reason=j.get('return_reason',j['reason']), requested=j['return_requested']))
     return dict(user=me, now=status['now'], returns=returns, loans=loans, reservations=reservations,
                 messages=status.get('messages',[]),requests=status.get('requests',[]))
 

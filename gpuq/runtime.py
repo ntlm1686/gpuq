@@ -100,6 +100,8 @@ def coordinate():
     if USER!=CFG['coordinator']:raise ValueError('Coordinator account only')
     mutex=lock('coordinator.lock')
     q=Queue(CFG,HOME/'gpuq.db')
+    if any(not j.get('attempt') for j in q.active()):
+        raise RuntimeError('Legacy jobs active. Let the old worker finish before upgrading')
     if os.path.lexists(SOCK):
         s=SOCK.lstat()
         if s.st_uid!=os.getuid() or not stat.S_ISSOCK(s.st_mode):raise RuntimeError('Unexpected socket path')
@@ -142,7 +144,13 @@ def submit(argv,cwd,name,count,minutes,mode,minimum=None,after=None):
     return rpc('submit',**spec)
 
 
-def sharing(lend=None,borrow=None,idle_minutes=None,long_minutes=None):
+def sharing(lend=None,borrow=None,idle_minutes=None,long_minutes=None,expected=None):
+    with (HOME/'sharing.lock').open('a') as guard:
+        fcntl.flock(guard,fcntl.LOCK_EX)
+        return update_sharing(lend,borrow,idle_minutes,long_minutes,expected)
+
+
+def update_sharing(lend,borrow,idle_minutes,long_minutes,expected):
     p=HOME/'sharing'
     value=dict(lend='auto',borrow=False,idle_minutes=CFG['idle_minutes'],long_minutes=CFG['long_minutes'])
     if p.exists():value.update(read(p))
@@ -150,6 +158,8 @@ def sharing(lend=None,borrow=None,idle_minutes=None,long_minutes=None):
     if any(v is not None for v in changes.values()):
         for k,v in changes.items():
             if v is None:continue
+            if expected is not None and expected.get(k)!=value[k] and value[k]!=v:
+                raise ValueError('共享设置已在其他窗口更新，请刷新后重试')
             if k.endswith('_minutes'):
                 if type(v)!=int or not 0<=v<=10**9:raise ValueError('Expected nonnegative minutes')
             elif type(v)!=bool and (k!='lend' or v!='auto'):raise ValueError('Invalid sharing setting')
@@ -185,13 +195,18 @@ def run_locked(key,attempt):
            and set(ids)<=set(allowed)
            and all(u==USER or not set(group).intersection(ids) or set(group)<=set(ids)
                    for u,group in CFG['owners'].items()))
+    busy_ids=[]
+    telemetry_failed=False
     try:
         cards=observe(CFG)
-        idle=valid and all(not cards[i]['busy'] for i in ids)
+        busy_ids=[i for i in ids if cards[i]['busy']]
+        idle=valid and not busy_ids
     except (OSError,ValueError,KeyError,subprocess.SubprocessError):
+        telemetry_failed=True
         idle=False
     # A lost response leaves no launch intent. A later tick rechecks under the same lock.
-    if not rpc('confirm',id=key,attempt=attempt,idle=idle):return
+    if not rpc('confirm',id=key,attempt=attempt,idle=idle,
+               busy_ids=busy_ids,telemetry_failed=telemetry_failed):return
     grant=dict(attempt=attempt,devices=[cards[i]['uuid'] for i in ids],ids=ids,
                supervisor=os.getpid(),confirmed_at=time.time())
     # Past this durable boundary, never automatically replay or expire the grant.
@@ -217,18 +232,22 @@ def run_locked(key,attempt):
     stopped=False
     while p.poll() is None:
         if (d/'manual_cancel').exists():
-            stopped=True
-            print('GPUQ sending SIGTERM to job group',flush=True)
+            if p.poll() is not None:break
             try:os.killpg(p.pid,signal.SIGTERM)
-            except ProcessLookupError:pass
+            except ProcessLookupError:break
+            stopped=True
+            print('GPUQ sent SIGTERM to job group',flush=True)
             until=time.monotonic()+CFG['terminate_seconds']
             while time.monotonic()<until:
                 p.poll()
                 try:os.killpg(p.pid,0)
                 except ProcessLookupError:break
                 time.sleep(0.25)
-            try:os.killpg(p.pid,signal.SIGKILL)
-            except ProcessLookupError:pass
+            else:
+                try:
+                    os.killpg(p.pid,0)
+                    os.killpg(p.pid,signal.SIGKILL)
+                except ProcessLookupError:pass
             break
         try:p.wait(timeout=0.5)
         except subprocess.TimeoutExpired:pass
@@ -269,10 +288,30 @@ def maintain(j):
     finally:guard.close()
 
 
+def pending_specs():
+    specs={}
+    invalid=[]
+    for p in HOME.glob('*/spec'):
+        d=p.parent
+        if any((d/f).exists() for f in ('grant','done','started')):continue
+        try:
+            spec=read(p)
+            if (not isinstance(spec,dict) or spec['id']!=d.name or not isinstance(spec['argv'],list)
+                    or not spec['argv'] or not isinstance(spec['cwd'],str) or not spec['cwd']
+                    or not all(isinstance(x,str) and chr(0) not in x for x in spec['argv'])
+                    or not spec['argv'][0] or chr(0) in spec['cwd']
+                    or any(type(spec[k])!=int for k in ('count','minimum','minutes'))
+                    or spec['mode'] not in ('owned','borrow','spare')):
+                raise ValueError('Invalid spec')
+            specs[d.name]=[spec[k] for k in ('count','minimum','minutes','mode')]
+        except (ValueError,KeyError,OSError,TypeError,RecursionError):
+            invalid.append(d.name)
+    return specs,invalid
+
+
 def tick():
-    ready=[p.parent.name for p in HOME.glob('*/spec') if not (p.parent/'grant').exists()
-           and not (p.parent/'done').exists() and not (p.parent/'started').exists()]
-    jobs=rpc('poll',protocol=3,ready=ready,**sharing())
+    specs,invalid=pending_specs()
+    jobs=rpc('poll',protocol=3,ready=list(specs),specs=specs,invalid=invalid,**sharing())
     for j in jobs:
         try:maintain(j)
         except Exception as e:

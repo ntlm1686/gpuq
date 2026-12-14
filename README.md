@@ -60,7 +60,7 @@ gpuq submit --name elastic --mode borrow --min-gpus 2 --gpus 4 --estimate 2h -- 
 
 Elastic jobs choose the device count at launch. Ordinary distributed training cannot shrink in place. The dashboard compares estimates with actual process runtime. Estimates, owner requests (`gpuq recall UUID`), reservations and policy changes never interrupt work. Only cancel a running job on explicit human request. The submitter confirms `gpuq cancel UUID` interactively before the supervisor sends SIGTERM and, if needed, SIGKILL.
 
-Owner-sized requests take priority. Short tasks can backfill known gaps. Equally ranked borrowers alternate when both can run. Fixed requests for the entire machine may wait under sustained owner demand. Reserve your cards against lending with `gpuq reserve --gpus 0,1 --start YYYY-MM-DDTHH:MM --time 2h` using your own indices and an ISO date. Reservations do not stop your own jobs or external processes.
+Owner-sized requests take priority. Short tasks can backfill known gaps. Eligible elastic and fixed requests for the whole machine alternate. A cancelled grant that never launched does not count as a turn. Long jobs requiring a loan can request consent while waiting. Approval never reserves GPUs or overrides a lending block. Wait for legacy jobs to finish before upgrading. Fixed requests for the entire machine may wait under sustained owner demand. Reserve your cards against lending with `gpuq reserve --gpus 0,1 --start YYYY-MM-DDTHH:MM --time 2h` using your own indices and an ISO date. Reservations do not stop your own jobs or external processes.
 
 ## Dashboard and security
 

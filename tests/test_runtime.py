@@ -78,3 +78,35 @@ class RuntimeTests(unittest.TestCase):
         rt.tick()
         self.assertEqual(self.j['state'],'cancelled')
         self.assertFalse((self.d/'result').exists())
+
+    def test_concurrent_changes_and_stale_form(self):
+        from concurrent.futures import ThreadPoolExecutor
+        original=rt.sharing()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            a=pool.submit(rt.sharing,lend=False)
+            b=pool.submit(rt.sharing,borrow=True)
+            a.result()
+            b.result()
+        self.assertEqual(rt.sharing(),dict(original,lend=False,borrow=True))
+        with self.assertRaises(ValueError):rt.sharing(lend=True,expected=original)
+        self.assertFalse(rt.sharing(idle_minutes=20,expected=original)['lend'])
+
+    def test_broken_spec_skipped(self):
+        rt.rpc('confirm',id=self.key,attempt=self.attempt,idle=False)
+        (self.d/'spec').write_text('{')
+        other=rt.submit(['/bin/true'],str(self.d),'next',2,5,'owned')
+        with patch.object(rt,'launch') as launch:
+            rt.tick()
+            launch.assert_called_once_with(other)
+        self.assertEqual(self.j['reason'],'Invalid launch spec')
+        self.assertEqual(other['cards'],[2,3])
+
+    def test_wrong_metadata_skipped(self):
+        rt.rpc('confirm',id=self.key,attempt=self.attempt,idle=False)
+        spec=rt.read(self.d/'spec')
+        spec['count']=1
+        rt.write(self.d/'spec',spec)
+        with patch.object(rt,'launch') as launch:
+            rt.tick()
+            launch.assert_not_called()
+        self.assertEqual(self.j['reason'],'Invalid launch spec')

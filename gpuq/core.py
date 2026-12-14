@@ -58,6 +58,7 @@ class Queue:
         self.items = {i:json.loads(s) for i,s in self.db.execute('select * from records order by rowid')}
         self.idle = {}
         self.missing = set()
+        self.invalid = set()
         self.requests = {}
         self.db.execute("""create table if not exists messages (
             id integer primary key, sender text, recipient text, sent real, body text, job text)""")
@@ -169,9 +170,16 @@ class Queue:
         return [dict(r) for r in self.db.execute(sql+' and id>? order by id limit 100',(u,u,int(after)))]
 
     def recall(self,j,now,reason):
-        if j['borrowed'] and 'return_requested' not in j:
-            j.update(return_requested=now,reason=reason)
-            self.save(j)
+        if not j['borrowed'] or j.get('return_reason')==reason:return
+        if reason:
+            j.setdefault('return_requested',now)
+            j['return_reason']=reason
+        else:
+            j.pop('return_requested',None)
+            j.pop('return_reason',None)
+        if not j.get('cancel_requested') and j.get('phase')!='uncertain':
+            j['reason']=reason or {'pending':'Pending launch','launching':'Launching'}.get(j.get('phase'),'Running')
+        self.save(j)
 
     def eligible(self,j,now):
         return j['state']=='queued' and j['id'] not in self.missing and self.online(j['user'],now)
@@ -182,7 +190,7 @@ class Queue:
         if j.get('cancel_requested'):
             j.update(state='cancelled',ended=now)
         else:
-            for k in ('start','end','return_requested','attempt','expires','phase'):
+            for k in ('start','end','return_requested','return_reason','competitors','attempt','expires','phase'):
                 j.pop(k,None)
             j.update(state='queued',cards=[],borrowed=[],reason='Rechecking GPUs')
         self.save(j)
@@ -197,27 +205,32 @@ class Queue:
                    and set(ids).intersection(r['cards']) for r in self.items.values())
 
     def reclaim(self,now):
-        active=self.active()
-        for j in active:
-            for i in j['borrowed']:
-                owner=self.owner[i]
-                if self.online(owner,now) and not self.workers[owner]['lend']:
-                    self.recall(j,now,'Owner disabled lending')
-                for r in self.items.values():
-                    if (r['state']=='reserved' and i in r['cards'] and r['end']>now
-                            and r['start']<max(j['end'],now+1)):
-                        self.recall(j,now,'Owner reservation')
-        for u,ids in self.own.items():
-            if not self.online(u,now):
-                continue
-            waiting=[j for j in self.items.values() if self.eligible(j,now)
-                     and j['user']==u and j['mode']!='spare']
-            for j in active:
-                if not set(ids).intersection(j['borrowed']):continue
-                # Requests requiring loans compete at job boundaries, without mutual veto.
-                if any(x['minimum']<=len(ids) or (j.get('confirmed') and self.workers[u]['borrow'])
-                       for x in waiting):
-                    self.recall(j,now,'Owner demand')
+        for j in self.active():
+            if not j['borrowed'] or j.get('return_reason')=='Owner request':continue
+            owner=self.owner[j['borrowed'][0]]
+            reason=None
+            if self.reservation(j['borrowed'],now,max(j['end'],now+1)):
+                reason='Owner reservation'
+            elif self.online(owner,now):
+                if not self.workers[owner]['lend']:reason='Owner disabled lending'
+                elif any(x['user']==owner and self.eligible(x,now) and x['mode']!='spare'
+                         and x['id'] not in j.get('competitors',[])
+                         and (x['minimum']<=len(self.own[owner]) or
+                              (j.get('confirmed') and self.workers[owner]['borrow']))
+                         for x in self.items.values()):
+                    reason='Owner demand'
+            self.recall(j,now,reason)
+
+    def approval_requests(self,queue,now):
+        # Consent is independent of capacity. Fixed multi-owner jobs can ask in advance.
+        for j in queue:
+            u=j['user']
+            if not self.eligible(j,now) or not self.workers[u]['borrow']:continue
+            for v,group in self.own.items():
+                if (len(group)>j['count'] or not self.needs_approval(j,v,now)
+                    or not self.online(v,now) or not self.workers[v]['lend']):continue
+                if j['minimum']>len(self.own[u]) or v in j.get('requested',[]):
+                    self.requests[v].append(j)
 
     def availability(self,v,now,offers):
         ids=set(self.own[v])
@@ -231,7 +244,9 @@ class Queue:
         elif any(ids.intersection(group) for group in offers.values()):reason='allocated'
         elif not w['can_lend']:reason='cooldown'
         else:reason='available'
-        return {**w,'can_lend':reason=='available','availability':reason,
+        next_reservation=min((r['start'] for r in self.items.values() if r['state']=='reserved'
+                              and r['start']>now and ids.intersection(r['cards'])),default=None)
+        return {**w,'next_reservation':next_reservation,'can_lend':reason=='available','availability':reason,
                 'lendable':sorted(ids) if reason=='available' else []}
 
     def plan(self,now):
@@ -240,7 +255,12 @@ class Queue:
         self.advance(now)
         self.sample(now)
         self.reclaim(now)
-        if not self.fresh(now):return {}
+        queue=[j for j in self.items.values() if j['state']=='queued']
+        self.approval_requests(queue,now)
+        self.competitors=set()
+        if not self.fresh(now):
+            for j in queue:j['reason']='Waiting for telemetry'
+            return {}
         held={i for j in self.active() for i in j['cards']}
         free={i for i in self.owner if i not in held and not self.cards[i]['busy']}
         until={i:float('inf') for i in free}
@@ -250,32 +270,46 @@ class Queue:
                 for i in free.intersection(r['cards']):
                     lend_until[i]=min(lend_until[i],r['start'])
         offers={}
-        queue=[j for j in self.items.values() if j['state']=='queued']
-        # Owner-sized requests first. Extra cards never displace protected work.
-        previous=max((x for x in self.items.values() if x.get('borrowed') and 'ended' in x),
+        # A flexible job competing for both groups takes a borrowing turn too.
+        for j in queue:
+            u=j['user']
+            if (not self.eligible(j,now) or j['mode']!='borrow' or not self.workers[u]['borrow']
+                    or j['count']<=len(self.own[u])):continue
+            if any(v!=u and set(group)<=free and self.allows(j,v,now)
+                   and all(now+60*j['minutes']<=lend_until[i] for i in group)
+                   for v,group in self.own.items()):
+                self.competitors.add(j['id'])
+        previous=max((x for x in self.items.values() if x.get('borrowed') and 'ended' in x
+                      and (x.get('started_at') is not None or x['state']=='done')),
                      key=lambda x:x['ended'],default={})
         def priority(j):
-            needs_loan=j['minimum']>len(self.own[j['user']])
-            tier=2 if j['mode']=='spare' else int(needs_loan)
-            # Alternate competing multi-card borrowers at job boundaries.
-            return (tier, needs_loan and previous.get('user')==j['user'], j.get('eligible',j['created']))
+            competes=j['id'] in self.competitors or j['minimum']>len(self.own[j['user']])
+            tier=2 if j['mode']=='spare' else int(competes)
+            return (tier, competes and previous.get('user')==j['user'], j.get('eligible',j['created']))
         for j in sorted(queue,key=priority):
             u=j['user']
             if not self.eligible(j,now):
-                j['reason']='Worker offline' if not self.online(u,now) else 'Launch spec missing'
+                j['reason']=('Worker offline' if not self.online(u,now) else
+                             'Invalid launch spec' if j['id'] in self.invalid else 'Launch spec missing')
                 continue
             finish=now+60*j['minutes']
             own=sorted(i for i in free if self.owner[i]==u and finish<=until[i])
             chosen=own[:j['count']]
             pending=[]
+            conflict=False
             borrowing=j['mode']!='owned' and self.workers[u]['borrow']
             if borrowing and len(chosen)<j['count']:
                 for v,group in self.own.items():
                     if v==u or len(group)>j['count']:continue
                     # A loan always covers the whole owner group, even in immediate mode.
-                    if not all(i in free and finish<=min(until[i],lend_until[i]) for i in group):continue
+                    if any(finish>lend_until.get(i,float('inf')) for i in group):
+                        conflict=True
+                        continue
+                    if not all(i in free and finish<=until[i] for i in group):continue
                     if any(x['user']==v and self.eligible(x,now) and x['mode']!='spare'
-                           and x['minimum']<=len(group) for x in queue):continue
+                           and x['minimum']<=len(group)
+                           and not (j['id'] in self.competitors and x['id'] in self.competitors)
+                           for x in queue):continue
                     if not self.policy(v,now)['can_lend']:continue
                     proposal=own[:j['count']-len(group)]+list(group)
                     if len(proposal)<j['minimum'] or len(proposal)<=len(chosen):continue
@@ -285,13 +319,20 @@ class Queue:
                         chosen=proposal
                         break
             if len(chosen)>=j['minimum']:
+                for requests in self.requests.values():
+                    if j in requests:requests.remove(j)
                 offers[j['id']]=chosen
                 free.difference_update(chosen)
                 j['reason']='Ready'
             else:
                 if pending:
-                    for v in pending:self.requests[v].append(j)
+                    for v in pending:
+                        if j not in self.requests[v]:
+                            j.setdefault('requested',[]).append(v)
+                            self.save(j)
+                            self.requests[v].append(j)
                     j['reason']='Awaiting owner approval'
+                elif conflict:j['reason']='Reservation conflict'
                 elif j['minimum']>len(self.own[u]) and not borrowing:
                     j['reason']='Borrowing disabled'
                 else:
@@ -323,9 +364,16 @@ class Queue:
             if a.get('protocol')!=3:raise ValueError('Upgrade GPUQ worker for paired lending')
             self.expire(now)
             ready=set(a['ready'])
+            invalid=set(a.get('invalid',[]))
+            specs=a.get('specs',{})
             for job in self.items.values():
                 if job['user']==u and job['state'] in ('queued','waiting'):
-                    if job['id'] in ready:self.missing.discard(job['id'])
+                    key=job['id']
+                    if key in invalid or (key in specs and specs[key]!=[job[k] for k in ('count','minimum','minutes','mode')]):
+                        self.invalid.add(key)
+                        ready.discard(key)
+                    else:self.invalid.discard(key)
+                    if key in ready:self.missing.discard(key)
                     else:self.missing.add(job['id'])
             lend=a.get('lend','auto')
             if type(lend)!=bool and lend!='auto':raise ValueError('Invalid lending mode')
@@ -335,7 +383,8 @@ class Queue:
             # Only claim IDs whose local launch specification is still present.
             for key,ids in offers.items():
                 j=self.items[key]
-                if j['user']!=u or key not in a['ready']:continue
+                if j['user']!=u or key not in ready:continue
+                j['competitors']=sorted(self.competitors-{key}) if key in self.competitors else []
                 j.update(cards=ids,borrowed=[i for i in ids if self.owner[i]!=u],
                          start=now,end=now+60*j['minutes'],state='running',reason='Pending launch',
                          phase='pending',attempt=uuid.uuid4().hex,expires=now+self.cfg.get('grant_seconds',60))
@@ -375,6 +424,11 @@ class Queue:
             return j
         if op=='confirm':
             if j.get('confirmed'):raise ValueError('Already confirmed')
+            busy=set(a.get('busy_ids',[])).intersection(j['cards'])
+            if a.get('telemetry_failed'):busy.update(j['cards'])
+            for i in busy:
+                self.idle.pop(self.owner[i],None)
+                if i in self.cards:self.cards[i]['busy']=True
             self.reclaim(now)
             finish=now+60*j['minutes']
             loan_ok=not j['borrowed'] or (self.workers.get(u,{}).get('borrow')
@@ -403,7 +457,11 @@ class Queue:
         elif op=='finish' and j['state']=='running':
             code=int(a['code'])
             state='done' if code==0 else 'failed'
-            if a.get('stopped'):state='cancelled' if j['reason']=='Cancelled' else 'stopped'
+            if a.get('stopped'):
+                state='cancelled' if j.get('cancel_requested') else 'stopped'
+                j['reason']='Cancelled' if state=='cancelled' else 'Stopped'
+            elif j.get('cancel_requested'):
+                j['reason']='Exited before cancellation'
             if j['reason'] in ('Running','Launching','Pending launch','Check supervisor'):j['reason']='' if code==0 else f'Exit {code}'
             j.update(state=state,ended=now,code=code,phase='finished')
             for k in ('started_at','finished_at','actual_seconds'):
