@@ -37,8 +37,8 @@ button.selected{background:#e6f5ef;color:#00654e;border-color:#b9d9cb}.tag{borde
 <div class="scroll"><table><thead><tr><th>任务</th><th>用户</th><th>GPU</th><th>状态</th><th>预计 / 实际</th><th>操作</th></tr></thead><tbody id="jobs"></tbody></table></div><p class="dim" id="hint"></p></section>
 <div class="two"><section><h2>过去 7 天 · 队列分配时长</h2><div id="hours"></div><small>按分配时间累计 GPU 小时，借用不产生债务。</small></section>
 <section><h2>我的共享设置</h2><form id="sharing">
-<label>外借策略<select id="lend"><option value="auto">两张卡连续空闲后外借</option><option value="on">整组空闲即外借</option><option value="off">禁止借出（优先于所有借卡批准）</option></select></label>
-<div class="two"><label>连续空闲（分钟）<input type="number" id="idle_minutes" required min="0"></label><label>超过此时长需同意（分钟）<input type="number" id="long_minutes" required min="0"></label></div>
+<label>外借策略<select id="lend"><option value="auto">按卡主闲置时间外借</option><option value="on">整组空闲即外借</option><option value="off">禁止借出（优先于所有借卡批准）</option></select></label>
+<div class="two"><label>卡主闲置（分钟）<input type="number" id="idle_minutes" required min="0"></label><label>超过此时长需同意（分钟）<input type="number" id="long_minutes" required min="0"></label></div>
 <label><input type="checkbox" id="borrow"> 允许我的任务借卡</label>
 <button class="primary">保存设置</button><small id="saved"></small></form><p class="dim" id="policy"></p></section></div>
 <section id="approvalPanel" hidden><h2>待确认的借卡申请</h2><div id="requests"></div></section>

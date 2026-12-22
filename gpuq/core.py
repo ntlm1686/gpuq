@@ -1,5 +1,7 @@
 """Single writer scheduler. Times are UTC Unix seconds; intervals are half-open."""
 import csv
+import os
+import pwd
 import json
 import sqlite3
 import subprocess
@@ -15,12 +17,24 @@ def observe(cfg):
         return list(csv.reader(raw.splitlines(), skipinitialspace=True))
 
     rows = query('gpu', 'index,uuid,name,memory.used,memory.total,utilization.gpu,temperature.gpu')
-    busy = {u for u, pid in query('compute-apps', 'gpu_uuid,pid')}
+    # A busy device is never free. Attribute the inactivity clock separately.
+    # Keep PIDs and accounts local to this sample, out of public status data.
+    users = {}
+    for gpu, pid in query('compute-apps', 'gpu_uuid,pid'):
+        try:
+            uid = os.stat(f'/proc/{int(pid)}').st_uid
+            account = pwd.getpwuid(uid).pw_name
+        except (OSError, ValueError, KeyError, OverflowError):
+            account = None
+        users.setdefault(gpu,set()).add(account)
+    owners = {i:user for user,ids in cfg['owners'].items() for i in ids}
     cards = {}
     for i, u, name, used, total, util, temp in rows:
         cards[int(i)] = dict(id=int(i), uuid=u, name=name, used=int(used), total=int(total),
                              util=int(util), temp=int(temp),
-                             busy=u in busy or int(used) > cfg['idle_memory_mib'] or int(util)>0)
+                             busy=u in users or int(used) > cfg['idle_memory_mib'] or int(util)>0,
+                             owner_active=owners.get(int(i)) in users.get(u,set()),
+                             unknown_user=None in users.get(u,set()))
     return cards
 
 
@@ -170,9 +184,16 @@ class Queue:
                 if (any(self.cards[i]['busy'] for i in self.own[u]) or
                     any(x['id']!=key and x.get('confirmed') and set(x['cards']).intersection(self.own[u])
                         for x in self.active())):saved.pop(u)
-        allocated={i for j in self.active() if j.get('confirmed') for i in j['cards']}
+        # Borrowed use consumes capacity but does not restart the lender's idle timer.
+        allocated={i:j['user'] for j in self.active() if j.get('confirmed') for i in j['cards']}
         for u,ids in self.own.items():
-            if any(i in allocated or self.cards[i]['busy'] for i in ids):
+            # A confirmed loan or a known external borrower can occupy the
+            # pair without counting as its owner's use. Utilization may lag
+            # a process exit. It still blocks placement until it clears.
+            if any(allocated.get(i)==u or
+                   self.cards[i].get('owner_active', i not in allocated and self.cards[i]['busy']) or
+                   (i not in allocated and self.cards[i].get('unknown_user',False))
+                   for i in ids):
                 self.idle.pop(u,None)
             else:
                 self.idle.setdefault(u,now)

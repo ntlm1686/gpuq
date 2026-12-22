@@ -255,15 +255,66 @@ class TestQueue(unittest.TestCase):
             self.assertEqual(bool(self.poll('a')),elapsed==1800)
         j=self.q.active()[0]
         self.assertTrue(self.confirm(j))
+        self.q.cards[0]['busy']=True
+        self.q.sample(self.t)
+        self.q.cards[0]['busy']=False
         self.finish(j)
+        again=self.add('a',3,'borrow')
+        self.assertTrue(self.poll('a'))
+        self.assertTrue(self.confirm(again))
+        self.finish(again)
         self.add('a',3,'borrow')
-        self.assertFalse(self.poll('a'))
         self.t=self.q.updated=self.t+1800
         self.q.cards[1]['busy']=True
         self.poll('b',lend='auto')
         self.assertFalse(self.poll('a'))
         self.q.cards[1]['busy']=False
         self.assertFalse(self.poll('a'))
+
+    def test_external_borrower_preserves_clock_until_physically_free(self):
+        self.t=self.q.updated=self.t+1801
+        self.q.cards[0].update(busy=True,owner_active=False,unknown_user=False)
+        self.poll('b',lend='auto')
+        j=self.add('a',4,'borrow')
+        self.assertFalse(self.poll('a'))
+        self.assertEqual(self.status()['workers']['b']['availability'],'busy')
+        self.q.cards[0]['busy']=False
+        self.assertEqual(self.poll('a'),[j])
+
+    def test_owner_use_on_either_card_resets_pair(self):
+        self.t=self.q.updated=self.t+1801
+        self.q.cards[1].update(busy=True,owner_active=True)
+        self.poll('b',lend='auto')
+        self.q.cards[1].update(busy=False,owner_active=False)
+        self.add('a',4,'borrow')
+        self.assertFalse(self.poll('a'))
+        self.assertEqual(self.status()['workers']['b']['idle_seconds'],0)
+        self.t=self.q.updated=self.t+1800
+        self.poll('b',lend='auto')
+        self.assertTrue(self.poll('a'))
+
+    def test_unidentified_external_user_resets_timer(self):
+        self.t=self.q.updated=self.t+1801
+        self.q.cards[0].update(busy=True,owner_active=False,unknown_user=True)
+        self.poll('b',lend='auto')
+        self.q.cards[0].update(busy=False,unknown_user=False)
+        self.add('a',4,'borrow')
+        self.assertFalse(self.poll('a'))
+
+    def test_observe_attributes_owner_and_does_not_expose_pid(self):
+        from gpuq.core import observe
+        from unittest.mock import patch
+        from types import SimpleNamespace
+        raw=['0, u0, gpu, 100, 80000, 0, 30\n2, u2, gpu, 100, 80000, 0, 30\n',
+             'u0, 67891\nu2, 67891\n']
+        with patch('gpuq.core.subprocess.check_output',side_effect=raw), \
+             patch('gpuq.core.os.stat',return_value=SimpleNamespace(st_uid=42)), \
+             patch('gpuq.core.pwd.getpwuid',return_value=SimpleNamespace(pw_name='a')):
+            cards=observe(self.cfg)
+        self.assertFalse(cards[0]['owner_active'])
+        self.assertTrue(cards[2]['owner_active'])
+        self.assertTrue(cards[0]['busy'] and cards[2]['busy'])
+        self.assertNotIn('67891',json.dumps(cards))
 
     def test_negotiation(self):
         j=self.add('a',4,'borrow',361)

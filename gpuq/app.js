@@ -25,10 +25,10 @@ function sharingStatus({workers,owners,cards,jobs,now,error},u){
  const running=jobs.filter(j=>j.state==='running');
  const remaining=Math.max(0,w.idle_minutes*60-w.idle_seconds);
  const states={unknown:'监控异常',offline:'离线，暂停外借',blocked:'禁止借出',busy:'未满足整组空闲',
-  reserved:'预约限制外借',allocated:'已安排任务',cooldown:'还需空闲 '+span(remaining),
+  reserved:'预约限制外借',allocated:'已安排任务',cooldown:'卡主还需闲置 '+span(remaining),
   available:'可整组外借 '+(w.lendable||[]).length+' 张'};
  const status=states[w.availability]||'等待调度确认';
- const policy=w.lend==='auto'?'自动外借 · 空闲 '+w.idle_minutes+' 分钟后开放':w.lend?'整组空闲即外借':'已关闭外借';
+ const policy=w.lend==='auto'?'自动外借 · 卡主未使用满 '+w.idle_minutes+' 分钟后开放':w.lend?'整组空闲即外借':'已关闭外借';
  const detail=w.settings_error?'共享设置异常，已暂停借入和外借':w.online?policy+(w.next_reservation?' · 下次预约 '+date(w.next_reservation):'')+' · 借入'+(w.borrow?'开启':'关闭'):'Worker 未连接，无法确认共享设置';
  const loans=running.filter(j=>j.borrowed.some(i=>ids.includes(i))).map(j=>
     'GPU '+j.borrowed.filter(i=>ids.includes(i)).join(', ')+' 借给 '+j.user+(j.return_requested?'（已请求归还）':''));
